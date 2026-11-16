@@ -1,4 +1,3 @@
-// DP GESTIONALE V395 - patch conservativa FATEL/archiviazione (07-11-2026)
 // V98 documenti separati
 
 require('dotenv').config();
@@ -702,11 +701,6 @@ function dpIsPublicRoute(req) {
   const method = String(req.method || 'GET').toUpperCase();
   const p = String(req.path || '/');
 
-  // V391: agente FATEL locale; queste tre rotte verificano sempre il token Bearer.
-  if ((method === 'GET' && (p === '/api/fatel-local/pending' || /^\/api\/fatel-local\/file\/[0-9]+$/.test(p))) ||
-      (method === 'POST' && /^\/api\/fatel-local\/ack\/[0-9]+$/.test(p)) ||
-      (method === 'GET' && p === '/api/fatel-local/cancellations') ||
-      (method === 'POST' && /^\/api\/fatel-local\/cancel-ack\/[0-9]+$/.test(p))) return true;
   if (p === '/accesso-dp' || p === '/esci-dp') return true;
   if (p === '/privacy' || p === '/condizioni' || p === '/condizioni-noleggio' || p === '/termini-noleggio' || p === '/cookie-policy') return true;
   if (p === '/privacy.pdf' || p === '/clausole.pdf' || p === '/privacy_file.pdf' || p === '/terms_file.pdf') return true;
@@ -2833,7 +2827,7 @@ async function dpV265MarkFatturaDaFare(id, metodo){
   try{
     const p = await get(`SELECT * FROM prenotazioni WHERE id=?`, [id]).catch(()=>null);
     if(!p || !p.id) return {ok:false, error:'prenotazione non trovata'};
-    if(['emessa','archiviata'].includes(String(p.fattura_stato || '').toLowerCase())) return {ok:true, skipped:'gia fatturata o promemoria archiviato'};
+    if(String(p.fattura_stato || '').toLowerCase() === 'emessa') return {ok:true, skipped:'gia fatturata'};
     const now = dpV265NowIso();
     await run(`UPDATE prenotazioni SET fattura_stato='da_fare', fattura_metodo=?, fattura_pagamento_data=COALESCE(fattura_pagamento_data, ?), pagamento_stato=COALESCE(pagamento_stato,'pagato'), pagamento_metodo=COALESCE(pagamento_metodo, ?) WHERE id=?`, [metodo || p.pagamento_metodo || 'pagamento', now, metodo || p.pagamento_metodo || 'pagamento', id]);
     return {ok:true};
@@ -2841,7 +2835,7 @@ async function dpV265MarkFatturaDaFare(id, metodo){
 }
 function dpV265InvoiceMessage(p){
   const code = p.codice || codicePratica(p.id);
-  return `DP RENT - FATTURA DA EMETTERE\n\nContratto: ${code}\nCliente: ${(p.nome||'')+' '+(p.cognome||'')}\nTelefono: ${p.telefono || ''}\nMetodo pagamento: ${p.fattura_metodo || p.pagamento_metodo || p.nexi_stato || ''}\nImporto contratto (totale fatturabile IVA inclusa): EUR ${euro(dpNRentGross(p))}\nData pagamento: ${p.fattura_pagamento_data ? dpV223DateIt(String(p.fattura_pagamento_data).slice(0,10)) : ''}\n\nApri: ${dpV265BaseUrl()}/contratto/${p.id}/gestisci\nFatture: ${dpV265BaseUrl()}/fatture-da-fare`;
+  return `DP RENT - FATTURA DA EMETTERE\n\nContratto: ${code}\nCliente: ${(p.nome||'')+' '+(p.cognome||'')}\nTelefono: ${p.telefono || ''}\nMetodo pagamento: ${p.fattura_metodo || p.pagamento_metodo || p.nexi_stato || ''}\nImporto: EUR ${euro(p.totale || 0)}\nData pagamento: ${p.fattura_pagamento_data ? dpV223DateIt(String(p.fattura_pagamento_data).slice(0,10)) : ''}\n\nApri: ${dpV265BaseUrl()}/contratto/${p.id}/gestisci\nFatture: ${dpV265BaseUrl()}/fatture-da-fare`;
 }
 async function dpV265SendInvoiceAlert(p){
   const msg = dpV265InvoiceMessage(p);
@@ -4547,6 +4541,32 @@ const DP_MASTER_PAGAMENTI = [
 ];
 function dpMasterNorm(v){return String(v||'').trim();}
 function dpMasterKey(v){return dpMasterNorm(v).toUpperCase().replace(/[^A-Z0-9]/g,'');}
+// V385: visualizza sempre un nome; se l'anagrafica e' incompleta segnala il problema.
+function dpMasterVisibleName(c){
+  const name=dpMasterNorm(c.ragione_sociale||c.azienda);
+  if(name)return name;
+  const person=[dpMasterNorm(c.nome),dpMasterNorm(c.cognome)].filter(Boolean).join(' ').trim();
+  return person||'';
+}
+function dpMasterDuplicateKeys(c){
+  const keys=[];
+  const cf=dpMasterKey(c.codice_fiscale), vat=dpMasterKey(c.piva);
+  if(cf)keys.push('CF:'+cf);
+  if(vat)keys.push('PIVA:'+vat.replace(/^IT(?=\d{11}$)/,''));
+  return keys;
+}
+async function dpMasterFindDuplicate(d,excludeId=0){
+  const keys=new Set(dpMasterDuplicateKeys(d));
+  if(!keys.size)return null;
+  // I valori possono provenire da importazioni con spazi, prefisso IT e punteggiatura.
+  // Controlla tutte le anagrafiche; NON cancella o fonde mai i record esistenti.
+  const rows=await all('SELECT id,ragione_sociale,nome,cognome,piva,codice_fiscale FROM dp_clienti_master');
+  return rows.find(x=>Number(x.id)!==Number(excludeId) && dpMasterDuplicateKeys(x).some(k=>keys.has(k)))||null;
+}
+function dpMasterDuplicateWarning(x){
+  const name=dpMasterVisibleName(x)||'Cliente senza nome';
+  return `<div class="notice" style="border:2px solid #b00020;padding:18px;margin:12px 0"><b>⚠️ Cliente già presente: ${esc(name)}</b><p>Codice fiscale o partita IVA già registrati. Nessun nuovo cliente è stato salvato.</p><p><a class="btn" href="/clienti-azienda/${Number(x.id)}">Apri cliente esistente</a> <a class="btn btn2" href="/clienti-azienda/${Number(x.id)}/modifica">Modifica cliente esistente</a></p></div>`;
+}
 function dpMasterSelect(name,value,rows,placeholder){
   return `<select name="${esc(name)}"><option value="">${esc(placeholder||'Seleziona...')}</option>${rows.map(x=>`<option value="${esc(x[0])}" ${String(value||'')===String(x[0])?'selected':''}>${esc(x[0])} - ${esc(x[1])}</option>`).join('')}</select>`;
 }
@@ -4707,10 +4727,17 @@ app.get('/clienti-azienda',async(req,res)=>{
     await dpMasterEnsure();
     const q=dpMasterNorm(req.query.q); const like=`%${q}%`;
     const rows=q
-      ? await all(`SELECT * FROM dp_clienti_master WHERE ragione_sociale LIKE ? OR piva LIKE ? OR codice_fiscale LIKE ? OR telefono LIKE ? OR citta LIKE ? ORDER BY ragione_sociale LIMIT 500`,[like,like,like,like,like])
+      ? await all(`SELECT * FROM dp_clienti_master WHERE ragione_sociale LIKE ? OR nome LIKE ? OR cognome LIKE ? OR codice LIKE ? OR piva LIKE ? OR codice_fiscale LIKE ? OR telefono LIKE ? OR citta LIKE ? ORDER BY ragione_sociale LIMIT 500`,[like,like,like,like,like,like,like,like])
       : await all(`SELECT * FROM dp_clienti_master ORDER BY ragione_sociale LIMIT 500`);
     const tot=await get(`SELECT COUNT(*) AS n FROM dp_clienti_master`).catch(()=>({n:rows.length}));
-    const trs=rows.map(x=>`<tr><td>${esc(x.codice||'')}</td><td><b>${esc(x.ragione_sociale||'')}</b></td><td>${esc(x.piva||'')}<br>${esc(x.codice_fiscale||'')}</td><td>${esc(x.citta||'')} ${esc(x.provincia||'')}</td><td>${esc(x.telefono||'')}</td><td>${esc(x.codice_iva||'-')}</td><td>${esc(x.codice_pagamento||'-')}</td><td>${x.banca_iban?esc(x.banca_iban):'-'}</td><td><a class="btn" href="/clienti-azienda/${x.id}">Apri</a><a class="btn btn2" href="/clienti-azienda/${x.id}/modifica">Modifica</a></td></tr>`).join('');
+    const allFiscal=await all('SELECT id,piva,codice_fiscale FROM dp_clienti_master');
+    const counts=new Map();
+    for(const c of allFiscal){for(const k of dpMasterDuplicateKeys(c))counts.set(k,(counts.get(k)||0)+1);}
+    const trs=rows.map(x=>{
+      const name=dpMasterVisibleName(x);
+      const duplicate=dpMasterDuplicateKeys(x).some(k=>(counts.get(k)||0)>1);
+      return `<tr><td>${esc(x.codice||'')}</td><td><b>${name?esc(name):'<span style="color:#b00020">⚠️ NOME MANCANTE</span>'}</b>${duplicate?'<div style="color:#b00020;font-weight:bold">⚠️ CODICE FISCALE / P.IVA DUPLICATI</div>':''}</td><td>${esc(x.piva||'')}<br>${esc(x.codice_fiscale||'')}</td><td>${esc(x.citta||'')} ${esc(x.provincia||'')}</td><td>${esc(x.telefono||'')}</td><td>${esc(x.codice_iva||'-')}</td><td>${esc(x.codice_pagamento||'-')}</td><td>${x.banca_iban?esc(x.banca_iban):'-'}</td><td><a class="btn" href="/clienti-azienda/${x.id}">Apri</a><a class="btn btn2" href="/clienti-azienda/${x.id}/modifica">Modifica</a></td></tr>`;
+    }).join('');
     res.send(page('Clienti aziendali',`<div class="box"><h2>👥 CLIENTI - ANAGRAFICA UNICA</h2><p><b>${Number(tot?.n||0)}</b> clienti condivisi tra <b>Noleggio, Trasporti e Officina</b>.</p><form><input name="q" value="${esc(q)}" placeholder="Cliente, P.IVA, C.F., telefono, città"><button>Cerca</button></form><a class="btn" href="/clienti-azienda/nuovo">＋ Nuovo cliente</a><a class="btn btn2" href="/">DP Gestionale</a></div><div class="box" style="overflow:auto"><table><tr><th>Codice</th><th>Cliente</th><th>P.IVA / CF</th><th>Località</th><th>Telefono</th><th>IVA</th><th>Pagamento</th><th>IBAN</th><th></th></tr>${trs||'<tr><td colspan="9">Nessun cliente</td></tr>'}</table></div>`));
   }catch(e){
     console.error('V308 clienti azienda:',e);
@@ -4719,27 +4746,43 @@ app.get('/clienti-azienda',async(req,res)=>{
 });
 app.get('/clienti-azienda/nuovo',async(req,res)=>{await dpMasterEnsure();res.send(dpMasterForm({},'/clienti-azienda','Nuovo cliente aziendale'));});
 app.post('/clienti-azienda',async(req,res)=>{
-  await dpMasterEnsure();const d=dpMasterBody(req.body);
-  const cols=Object.keys(d), vals=Object.values(d);
-  const r=await run(`INSERT INTO dp_clienti_master(${cols.join(',')},updated_at) VALUES(${cols.map(()=>'?').join(',')},CURRENT_TIMESTAMP)`,vals);
-  await dpMasterSyncOne(r.lastID);res.redirect('/clienti-azienda/'+r.lastID);
+  try{
+    await dpMasterEnsure();const d=dpMasterBody(req.body);
+    if(!dpMasterVisibleName(d))return res.status(400).send(dpMasterForm(d,'/clienti-azienda','Nuovo cliente: inserire nome o ragione sociale'));
+    const duplicate=await dpMasterFindDuplicate(d);
+    if(duplicate)return res.status(409).send(page('Cliente già presente',dpMasterDuplicateWarning(duplicate)));
+    const cols=Object.keys(d), vals=Object.values(d);
+    const r=await run(`INSERT INTO dp_clienti_master(${cols.join(',')},updated_at) VALUES(${cols.map(()=>'?').join(',')},CURRENT_TIMESTAMP)`,vals);
+    await dpMasterSyncOne(r.lastID);res.redirect('/clienti-azienda/'+r.lastID);
+  }catch(e){console.error('V385 insert cliente:',e);res.status(500).send(page('Errore cliente',`<div class="box"><h2>Cliente non salvato</h2><p>${esc(e.message||String(e))}</p><a class="btn" href="/clienti-azienda">Torna ai clienti</a></div>`));}
 });
 app.get('/clienti-azienda/:id',async(req,res)=>{
   await dpMasterEnsure();const c=await get(`SELECT * FROM dp_clienti_master WHERE id=?`,[req.params.id]);if(!c)return res.redirect('/clienti-azienda');
-  res.send(page('Scheda cliente',`<div class="box"><h2>👥 ${esc(c.ragione_sociale||'')}</h2><p><b>P.IVA:</b> ${esc(c.piva||'')} &nbsp; <b>CF:</b> ${esc(c.codice_fiscale||'')}</p><p><b>Telefono:</b> ${esc(c.telefono||'')} &nbsp; <b>Email:</b> ${esc(c.email||'')}</p><p><b>PEC / SDI:</b> ${esc(c.pec||'')} / ${esc(c.sdi||'')}</p><hr><p><b>Codice IVA:</b> ${esc(c.codice_iva||'-')}</p><p><b>Pagamento:</b> ${esc(c.codice_pagamento||'-')}</p><p><b>Banca:</b> ${esc(c.banca_cliente||'-')}</p><p><b>IBAN:</b> ${esc(c.banca_iban||'-')}</p><p><a class="btn" href="/clienti-azienda/${c.id}/modifica">✏️ Modifica</a><a class="btn btn2" href="/clienti-azienda">Torna clienti</a></p></div>`));
+  res.send(page('Scheda cliente',`<div class="box"><h2>👥 ${esc(dpMasterVisibleName(c)||'NOME MANCANTE — MODIFICARE')}</h2><p><b>P.IVA:</b> ${esc(c.piva||'')} &nbsp; <b>CF:</b> ${esc(c.codice_fiscale||'')}</p><p><b>Telefono:</b> ${esc(c.telefono||'')} &nbsp; <b>Email:</b> ${esc(c.email||'')}</p><p><b>PEC / SDI:</b> ${esc(c.pec||'')} / ${esc(c.sdi||'')}</p><hr><p><b>Codice IVA:</b> ${esc(c.codice_iva||'-')}</p><p><b>Pagamento:</b> ${esc(c.codice_pagamento||'-')}</p><p><b>Banca:</b> ${esc(c.banca_cliente||'-')}</p><p><b>IBAN:</b> ${esc(c.banca_iban||'-')}</p><p><a class="btn" href="/clienti-azienda/${c.id}/modifica">✏️ Modifica</a><a class="btn btn2" href="/clienti-azienda">Torna clienti</a></p></div>`));
 });
 app.get('/clienti-azienda/:id/modifica',async(req,res)=>{await dpMasterEnsure();const c=await get(`SELECT * FROM dp_clienti_master WHERE id=?`,[req.params.id]);if(!c)return res.redirect('/clienti-azienda');res.send(dpMasterForm(c,`/clienti-azienda/${c.id}/modifica`,'Modifica cliente aziendale'));});
 app.post('/clienti-azienda/:id/modifica',async(req,res)=>{
-  await dpMasterEnsure();const d=dpMasterBody(req.body);const cols=Object.keys(d),vals=Object.values(d);
-  await run(`UPDATE dp_clienti_master SET ${cols.map(k=>`${k}=?`).join(',')},updated_at=CURRENT_TIMESTAMP WHERE id=?`,[...vals,req.params.id]);
-  await dpMasterSyncOne(req.params.id);res.redirect('/clienti-azienda/'+req.params.id);
+  try{
+    await dpMasterEnsure();const d=dpMasterBody(req.body);
+    if(!dpMasterVisibleName(d))return res.status(400).send(page('Nome obbligatorio','<div class="box">Inserire nome o ragione sociale. <a href="/clienti-azienda">Torna ai clienti</a></div>'));
+    const duplicate=await dpMasterFindDuplicate(d,req.params.id);
+    // Record storici già duplicati: consentiamo di correggere il nome senza imporre una cancellazione rischiosa.
+    if(duplicate){
+      const current=await get('SELECT * FROM dp_clienti_master WHERE id=?',[req.params.id]);
+      const sameExisting=dpMasterDuplicateKeys(current||{}).some(k=>dpMasterDuplicateKeys(d).includes(k) && dpMasterDuplicateKeys(duplicate).includes(k));
+      if(!sameExisting)return res.status(409).send(page('Cliente già presente',dpMasterDuplicateWarning(duplicate)));
+    }
+    const cols=Object.keys(d),vals=Object.values(d);
+    await run(`UPDATE dp_clienti_master SET ${cols.map(k=>`${k}=?`).join(',')},updated_at=CURRENT_TIMESTAMP WHERE id=?`,[...vals,req.params.id]);
+    await dpMasterSyncOne(req.params.id);res.redirect('/clienti-azienda/'+req.params.id);
+  }catch(e){console.error('V385 modifica cliente:',e);res.status(500).send(page('Errore cliente',`<div class="box"><h2>Modifica non salvata</h2><p>${esc(e.message||String(e))}</p><a class="btn" href="/clienti-azienda">Torna ai clienti</a></div>`));}
 });
 setTimeout(()=>dpMasterEnsure().catch(e=>console.log('V308 clienti master:',e.message)),2500).unref?.();
 
 
 app.get('/', async (req, res) => {
   try {
-    const rentFatt = await get(`SELECT COUNT(*) as tot FROM prenotazioni WHERE (COALESCE(fattura_stato,'')='da_fare' OR (COALESCE(nexi_stato,'')='pagato' AND COALESCE(fattura_stato,'') NOT IN ('emessa','fatturata','pronta_fic','archiviata'))) AND COALESCE(fattura_stato,'')<>'archiviata'`).catch(()=>({tot:0}));
+    const rentFatt = await get(`SELECT COUNT(*) as tot FROM prenotazioni WHERE (COALESCE(fattura_stato,'')='da_fare' OR (COALESCE(nexi_stato,'')='pagato' AND COALESCE(fattura_stato,'') NOT IN ('emessa','fatturata')))`).catch(()=>({tot:0}));
     const trOrd = await get(`SELECT COUNT(*) as tot FROM trasporti_ordini`).catch(()=>({tot:0}));
     const trDaFatt = await get(`SELECT COUNT(*) as tot FROM trasporti_ordini WHERE COALESCE(stato,'') IN ('CONSEGNATO','DA_FATTURARE') AND (COALESCE(num_fattura,'')='' OR COALESCE(num_fattura,'0')='0')`).catch(()=>({tot:0}));
     res.send(page('DP Gestionale', `
@@ -4771,7 +4814,7 @@ app.get('/noleggio', async (req, res) => {
     const atteseRowsV137 = await v137AtteseRows().catch(()=>[]);
     const allMezzi = await all(`SELECT * FROM mezzi`).catch(()=>[]);
     const alertsCount = (allMezzi||[]).map(m => alertMezzo(m)).filter(Boolean).length;
-    const fattureCountRow = await get(`SELECT COUNT(*) as tot FROM prenotazioni WHERE (COALESCE(fattura_stato,'')='da_fare' OR (COALESCE(nexi_stato,'')='pagato' AND COALESCE(fattura_stato,'') NOT IN ('emessa','fatturata','pronta_fic','archiviata'))) AND COALESCE(fattura_stato,'')<>'archiviata'`).catch(()=>({tot:0}));
+    const fattureCountRow = await get(`SELECT COUNT(*) as tot FROM prenotazioni WHERE (COALESCE(fattura_stato,'')='da_fare' OR (COALESCE(nexi_stato,'')='pagato' AND COALESCE(fattura_stato,'') NOT IN ('emessa','fatturata')))`).catch(()=>({tot:0}));
     res.send(page('DP RENT', `
       <div class="dp-one-page">
         <section class="dp-home-hero"><h2>DP RENT</h2><p>Gestionale noleggio</p></section>
@@ -9125,68 +9168,18 @@ app.get('/nexi-ko/:id', async (req, res) => {
 
 // V265 - pagina fatture da emettere
 app.get('/fatture-da-fare', async (req,res)=>{
-  const rows = await all(`SELECT * FROM prenotazioni WHERE (COALESCE(fattura_stato,'')='da_fare' OR (COALESCE(nexi_stato,'')='pagato' AND COALESCE(fattura_stato,'') NOT IN ('emessa','fatturata','pronta_fic','archiviata'))) AND COALESCE(fattura_stato,'') <> 'archiviata' ORDER BY COALESCE(fattura_pagamento_data,data_inizio) DESC, id DESC`).catch(()=>[]);
-  const archived=await all(`SELECT * FROM prenotazioni WHERE fattura_stato='archiviata' ORDER BY id DESC LIMIT 100`).catch(()=>[]);
+  await dpV265CheckInvoiceAlerts().catch(()=>{});
+  const rows = await all(`SELECT * FROM prenotazioni WHERE (COALESCE(fattura_stato,'')='da_fare' OR (COALESCE(nexi_stato,'')='pagato' AND COALESCE(fattura_stato,'') NOT IN ('emessa','fatturata','pronta_fic'))) ORDER BY COALESCE(fattura_pagamento_data,data_inizio) DESC, id DESC`).catch(()=>[]);
   const history=await all(`SELECT * FROM noleggio_fatture ORDER BY data_fattura DESC,id DESC LIMIT 100`).catch(()=>[]);
-  const cards=(rows||[]).map(p=>{const code=p.codice||codicePratica(p.id);const age=p.fattura_pagamento_data?Math.floor((Date.now()-new Date(p.fattura_pagamento_data).getTime())/3600000):'';const red=age!==''&&age>=48&&!Number(p.fattura_alert_48h_inviato||0);return `<div class="box" style="border-left:10px solid ${red?'#d70000':'#ffb000'};margin-bottom:14px"><h2>${red?'🔴':'🟡'} ${esc(code)}</h2><p><b>Cliente:</b> ${esc((p.ragione_sociale||((p.nome||'')+' '+(p.cognome||''))))}</p><p><b>Importo:</b> € ${euro(dpNRentGross(p))} &nbsp; <b>Metodo:</b> ${esc(p.fattura_metodo||p.pagamento_metodo||p.nexi_stato||'')}</p><a class="btn" href="/noleggio/fattura/crea/${p.id}">🧾 CREA FATTURA N</a><a class="btn btn2" href="/contratto/${p.id}/gestisci">Apri contratto</a><a class="btn btn3" href="/pdf-view/${p.id}">Contratto PDF</a><a class="btn btn2" href="/fatture-da-fare/${p.id}/archivia">🔕 ARCHIVIA PROMEMORIA</a></div>`;}).join('')||'<div class="box"><h2 class="ok">✅ Nessun noleggio da fatturare</h2></div>';
+  const cards=(rows||[]).map(p=>{const code=p.codice||codicePratica(p.id);const age=p.fattura_pagamento_data?Math.floor((Date.now()-new Date(p.fattura_pagamento_data).getTime())/3600000):'';const red=age!==''&&age>=48&&!Number(p.fattura_alert_48h_inviato||0);return `<div class="box" style="border-left:10px solid ${red?'#d70000':'#ffb000'};margin-bottom:14px"><h2>${red?'🔴':'🟡'} ${esc(code)}</h2><p><b>Cliente:</b> ${esc((p.ragione_sociale||((p.nome||'')+' '+(p.cognome||''))))}</p><p><b>Importo:</b> € ${euro(dpNRentGross(p))} &nbsp; <b>Metodo:</b> ${esc(p.fattura_metodo||p.pagamento_metodo||p.nexi_stato||'')}</p><a class="btn" href="/noleggio/fattura/crea/${p.id}">🧾 CREA FATTURA N</a><a class="btn btn2" href="/contratto/${p.id}/gestisci">Apri contratto</a><a class="btn btn3" href="/pdf-view/${p.id}">Contratto PDF</a></div>`;}).join('')||'<div class="box"><h2 class="ok">✅ Nessun noleggio da fatturare</h2></div>';
   const hist=history.length?`<div class="box" style="overflow:auto"><h2>📚 Storico fatture DP RENT</h2><table><tr><th>N.</th><th>Data</th><th>Cliente</th><th>Totale</th><th>Stato</th><th>Azioni</th></tr>${history.map(f=>`<tr><td><b>${esc(f.numero_display)}</b></td><td>${esc(dpTItDate(f.data_fattura))}</td><td>${esc(f.cliente)}</td><td>€ ${euro(f.totale||0)}</td><td>${esc(f.stato)}</td><td><a class="btn" href="/noleggio/fattura/${f.id}">APRI</a><a class="btn btn2" target="_blank" href="/noleggio/fattura/${f.id}.pdf">PDF</a></td></tr>`).join('')}</table></div>`:'';
-  const archivedCards=archived.length?`<div class="box"><details><summary><b>🔕 Promemoria archiviati (${archived.length})</b></summary><p>Questi contratti non sono indicati come fatturati: hai soltanto disattivato il promemoria automatico.</p>${archived.map(p=>`<div style="padding:10px 0;border-bottom:1px solid #ddd"><b>${esc(p.codice||codicePratica(p.id))}</b> — ${esc(p.ragione_sociale||((p.nome||'')+' '+(p.cognome||'')))} <a class="btn btn2" href="/contratto/${p.id}/gestisci">Apri contratto</a><form method="POST" action="/fatture-da-fare/${p.id}/ripristina" style="display:inline"><button class="btn" type="submit">Riattiva promemoria</button></form></div>`).join('')}</details></div>`:'';
-  res.send(page('Fatture DP RENT',`<div class="dp-one-page"><section class="dp-home-hero"><h2>🧾 FATTURE DP RENT</h2><p>Numerazione separata: serie N</p></section><p><b>Nota:</b> Archivia promemoria non emette una fattura e non elimina il contratto.</p>${cards}${archivedCards}${hist}<a class="btn btn2" href="/fatturazione">Fatturazione DP</a></div>`));
+  res.send(page('Fatture DP RENT',`<div class="dp-one-page"><section class="dp-home-hero"><h2>🧾 FATTURE DP RENT</h2><p>Numerazione separata: serie N</p></section>${cards}${hist}<a class="btn btn2" href="/fatturazione">Fatturazione DP</a></div>`));
 });
 
 app.post('/contratto/:id/pagato-fattura-da-fare', async (req,res)=>{
   await run(`UPDATE prenotazioni SET pagamento_stato='pagato', stato=COALESCE(stato,'pagato') WHERE id=?`, [req.params.id]).catch(()=>{});
   await dpV265MarkFatturaDaFare(req.params.id, 'Manuale/Bonifico').catch(()=>{});
   res.redirect('/fatture-da-fare');
-});
-// V395: migrazione conservativa dello schema esistente, senza azzerare prenotazioni.
-async function dpV395EnsureInvoiceReminderSchema(){
-  const cols=await all('PRAGMA table_info(prenotazioni)');
-  const names=new Set((cols||[]).map(c=>String(c.name||'').toLowerCase()));
-  if(!names.has('updated_at')){
-    try{await run('ALTER TABLE prenotazioni ADD COLUMN updated_at TEXT');}
-    catch(e){if(!/duplicate column name/i.test(String(e.message||'')))throw e;}
-  }
-}
-// V394: la pagina di conferma GET e separata dal POST che modifica i dati.
-// Se Safari viene reindirizzato al login, puo tornare qui senza eseguire modifiche.
-app.get('/fatture-da-fare/:id/archivia', async (req,res)=>{
-  const id=Number(req.params.id);
-  if(!Number.isSafeInteger(id)||id<=0)return res.status(400).send('ID contratto non valido');
-  const p=await get('SELECT id,codice,nome,cognome,ragione_sociale,fattura_stato FROM prenotazioni WHERE id=?',[id]).catch(()=>null);
-  if(!p)return res.status(404).send(page('Contratto non trovato','<div class="box"><a class="btn" href="/fatture-da-fare">Torna alle fatture</a></div>'));
-  const existing=await get('SELECT id FROM noleggio_fatture WHERE prenotazione_id=?',[id]).catch(()=>null);
-  const stato=String(p.fattura_stato||'').toLowerCase();
-  const blocked=!!existing||['emessa','fatturata','pronta_fic'].includes(stato);
-  const name=esc(p.ragione_sociale||((p.nome||'')+' '+(p.cognome||'')));
-  res.set('Cache-Control','no-store');
-  res.send(page('Conferma archiviazione promemoria',`<div class="box"><h2>🔕 Archivia promemoria fatturazione</h2><p><b>Contratto:</b> ${esc(p.codice||String(id))}</p><p><b>Cliente:</b> ${name}</p><p>Questa operazione non cancella il contratto, non cambia il pagamento e non attesta l'emissione di una fattura. Disattiva il promemoria di fatturazione.</p>${blocked?'<p class="bad"><b>Bloccato:</b> esiste una fattura collegata o uno stato fiscale incompatibile. Gestire prima il documento.</p>':stato==='archiviata'?'<p>Il promemoria risulta gia archiviato.</p>':`<form method="POST" action="/fatture-da-fare/${id}/archivia"><button class="btn" type="submit">CONFERMA ARCHIVIAZIONE</button></form>`}<a class="btn btn2" href="/fatture-da-fare">Annulla e torna alle fatture</a></div>`));
-});
-// V393: silenzia solo il promemoria interno, senza alterare contratti, pagamenti o stato fiscale.
-app.post('/fatture-da-fare/:id/archivia', async (req,res)=>{
-  const id=Number(req.params.id);
-  if(!Number.isSafeInteger(id)||id<=0)return res.status(400).send('ID contratto non valido');
-  const p=await get('SELECT id,fattura_stato FROM prenotazioni WHERE id=?',[id]).catch(()=>null);
-  if(!p)return res.status(404).send('Contratto non trovato');
-  const existing=await get('SELECT id FROM noleggio_fatture WHERE prenotazione_id=?',[id]).catch(()=>null);
-  if(existing)return res.status(409).send(page('Promemoria non archiviato','<div class="box"><h2>Esiste una fattura collegata</h2><p>Gestire prima il documento nella sezione storico.</p><a class="btn" href="/fatture-da-fare">Torna</a></div>'));
-  if(['emessa','fatturata','pronta_fic'].includes(String(p.fattura_stato||'').toLowerCase()))return res.status(409).send('Stato fatturazione non archiviabile');
-  try{
-    await dpV395EnsureInvoiceReminderSchema();
-    await run("UPDATE prenotazioni SET fattura_stato='archiviata',fattura_alert_48h_inviato=1,fattura_note=COALESCE(fattura_note,'') || ?,updated_at=CURRENT_TIMESTAMP WHERE id=?",['\nPromemoria fatturazione archiviato (fattura NON attestata come emessa): '+new Date().toISOString(),id]);
-    return res.redirect(303,'/fatture-da-fare');
-  }catch(e){
-    console.error('V395 archivia promemoria:',e);
-    return res.status(500).send(page('Archiviazione non riuscita',`<div class="box"><h2>Promemoria non archiviato</h2><p>${esc(e.message)}</p><a class="btn" href="/fatture-da-fare">Torna alle fatture</a></div>`));
-  }
-});
-app.post('/fatture-da-fare/:id/ripristina', async (req,res)=>{
-  const id=Number(req.params.id);
-  try{
-    await dpV395EnsureInvoiceReminderSchema();
-    await run("UPDATE prenotazioni SET fattura_stato='da_fare',fattura_alert_48h_inviato=1,fattura_note=COALESCE(fattura_note,'') || ?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND fattura_stato='archiviata'",['\nPromemoria fatturazione ripristinato: '+new Date().toISOString(),id]);
-    return res.redirect(303,'/fatture-da-fare');
-  }catch(e){console.error('V395 ripristina promemoria:',e);return res.status(500).send(page('Ripristino non riuscito',`<div class="box"><p>${esc(e.message)}</p><a class="btn" href="/fatture-da-fare">Torna</a></div>`));}
 });
 app.post('/fatture-da-fare/:id/emessa', async (req,res)=>{
   await run(`UPDATE prenotazioni SET fattura_stato='emessa', fattura_alert_48h_inviato=1, fattura_note=COALESCE(fattura_note,'') || ? WHERE id=?`, ['\nSegnata fatturata il '+new Date().toLocaleString('it-IT'), req.params.id]).catch(()=>{});
@@ -13937,7 +13930,7 @@ app.get('/trasporti/fatturazione', async (req,res)=>{
       <a class="btn btn2" href="/note-credito/nuova?settore=TRASPORTI&fattura_id=${f.id}">NOTA DI CREDITO</a>
       ${f.stato!=='INVIATA_FIC'?`<a class="btn btn2" href="/trasporti/fattura/${f.id}/modifica">MODIFICA</a>
       <form method="POST" action="/trasporti/fattura/${f.id}/annulla" style="display:inline" onsubmit="return confirm('Attesti che questa fattura e soltanto una bozza MAI emessa, consegnata, acquisita da Fatel o inviata allo SdI? L XML su Drive verra spostato nel cestino prima della cancellazione.')">
-        <input type="hidden" name="conferma" value="MAI_EMESSA">${dpFatelLocalEnabledV390()?`<label style="display:block;max-width:510px;margin:8px 0;font-size:13px"><input type="checkbox" name="conferma_xml_locale" value="NON_IMPORTATO_AUTOMATICO" required> Confermo che l'XML NON e stato importato in FATEL o inviato allo SdI. L'agente spostera automaticamente il file in quarantena.</label>`:``}<button class="btn" style="background:#8b0000">ELIMINA BOZZA</button>
+        <input type="hidden" name="conferma" value="MAI_EMESSA"><button class="btn" style="background:#8b0000">ELIMINA BOZZA</button>
       </form>`:''}
     </td>
   </tr>`;
@@ -14015,7 +14008,7 @@ app.get('/trasporti/fattura/:id([0-9]+)',async(req,res)=>{
     <a class="btn" target="_blank" href="/trasporti/fattura/${f.id}.pdf">📄 APRI PDF</a> <a class="btn btn2" href="/fatturazione/xml/check/trasporti/${f.id}">📤 XML per Fatel</a> <a class="btn btn2" href="/note-credito/nuova?settore=TRASPORTI&fattura_id=${f.id}">↩️ NOTA DI CREDITO</a>
     ${f.stato!=='INVIATA_FIC'?`<a class="btn btn2" href="/trasporti/fattura/${f.id}/modifica">✏️ MODIFICA FATTURA</a>`:''}
     ${f.stato!=='INVIATA_FIC'?`<form method="POST" action="/trasporti/fattura/${f.id}/inviata-fic" style="display:inline" onsubmit="return confirm('Confermi che questa fattura è stata emessa/inviata in Fatture in Cloud?')"><button class="btn dp-green">☁️ SEGNA INVIATA FATTURE IN CLOUD</button></form>`:''}
-    ${f.stato!=='INVIATA_FIC'?`<form method="POST" action="/trasporti/fattura/${f.id}/annulla" style="display:inline" onsubmit="return confirm('Attesti che il documento non e MAI stato emesso, consegnato, acquisito da Fatel o trasmesso allo SdI? La cancellazione e tracciata.')"><input type="hidden" name="conferma" value="MAI_EMESSA">${dpFatelLocalEnabledV390()?`<label style="display:block;max-width:510px;margin:8px 0;font-size:13px"><input type="checkbox" name="conferma_xml_locale" value="NON_IMPORTATO_AUTOMATICO" required> Confermo che l'XML NON e stato importato in FATEL o inviato allo SdI. L'agente spostera automaticamente il file in quarantena.</label>`:``}<button class="btn btn2">Elimina bozza non emessa</button></form>`:''}
+    ${f.stato!=='INVIATA_FIC'?`<form method="POST" action="/trasporti/fattura/${f.id}/annulla" style="display:inline" onsubmit="return confirm('Attesti che il documento non e MAI stato emesso, consegnato, acquisito da Fatel o trasmesso allo SdI? La cancellazione e tracciata.')"><input type="hidden" name="conferma" value="MAI_EMESSA"><button class="btn btn2">Elimina bozza non emessa</button></form>`:''}
     </div><div class="box" style="overflow:auto"><table><tr><th>DDT</th><th>Auto</th><th>Tratta</th><th>Imponibile</th><th>IVA</th></tr>${rows}</table>
     <h3>Imponibile € ${euro(f.imponibile)}<br>IVA € ${euro(f.iva)}<br>Totale € ${euro(f.totale)}</h3></div>`));
 });
@@ -14092,9 +14085,8 @@ app.post('/trasporti/fattura/:id/annulla',async(req,res)=>{
   const rows=await all(`SELECT * FROM dp_xml_exports WHERE fattura_id=? AND tipo IN (?,?,?)`,[f.id,...aliases]);
   if(rows.length>1)throw new Error('Piu XML associati alla fattura: verifica manuale necessaria, nessuna cancellazione');
   if(rows.length&&(!rows[0].file_id||!rows[0].file_name))throw new Error('XML privo di file ID o nome: nessuna cancellazione');
-  if(rows.length&&!String(rows[0].file_id||'').startsWith('LOCAL:')&&String(process.env.DP_FATEL_DELETE_TOKEN||'').length<32)throw new Error('DP_FATEL_DELETE_TOKEN non configurato: nessuna cancellazione');
+  if(rows.length&&String(process.env.DP_FATEL_DELETE_TOKEN||'').length<32)throw new Error('DP_FATEL_DELETE_TOKEN non configurato: nessuna cancellazione');
   const links=await all('SELECT * FROM trasporti_fattura_ordini WHERE fattura_id=?',[f.id]);
-  await dpFatelLocalEnsureV390();
   await run('BEGIN IMMEDIATE');
   try{
    const q=await get('SELECT stato FROM trasporti_fatture WHERE id=?',[f.id]);
@@ -14102,7 +14094,7 @@ app.post('/trasporti/fattura/:id/annulla',async(req,res)=>{
    await dpInvoiceNoCollected('TRASPORTI',f.id);
    const current=await all(`SELECT * FROM dp_xml_exports WHERE fattura_id=? AND tipo IN (?,?,?)`,[f.id,...aliases]);
    if(current.length!==rows.length||current.some((x,i)=>x.file_id!==rows[i].file_id||x.file_name!==rows[i].file_name))throw new Error('XML cambiato nel frattempo: riprovare');
-   if(current.length){if(String(current[0].file_id||'').startsWith('LOCAL:'))await dpV392CancelLocalXml(current[0],'trasporti',f.id,req.body);else{await dpV377TrashRentXml(current[0]);driveTrashed=true;}}
+   if(current.length){await dpV377TrashRentXml(current[0]);driveTrashed=true;}
    await run('INSERT INTO dp_invoice_draft_cancellations(settore,fattura_id,anno,serie,numero,documento_json,attestazione) VALUES(?,?,?,?,?,?,?)',
      ['trasporti',f.id,f.anno,f.serie,f.numero,JSON.stringify({fattura:f,ordini:links}),'MAI_EMESSA']);
    if(current.length)await run(`DELETE FROM dp_xml_exports WHERE fattura_id=? AND tipo IN (?,?,?)`,[f.id,...aliases]);
@@ -14491,7 +14483,7 @@ app.get('/noleggio/fattura/:id([0-9]+)',async(req,res)=>{
   const correctionHtml=showCorrection?`<div style="border:1px solid #d99;border-radius:10px;padding:12px;margin:12px 0"><b>Intestatario differente dal contratto aggiornato</b><p>In fattura: <b>${esc(f.cliente)}</b><br>Nel contratto: <b>${esc(correctedName)}</b></p><form method="POST" action="/noleggio/fattura/${f.id}/aggiorna-intestatario" onsubmit="return confirm('Aggiornare l’intestatario della fattura non inviata con quello del contratto?')"><input type="hidden" name="conferma" value="SI"><button type="submit">🔄 Allinea intestatario dalla pratica</button></form><small>Non modifica il contratto, i dati fiscali, i totali o le fatture gia inviate. Non usare se questa fattura e gia stata consegnata/inviata.</small></div>`:'';
   res.send(page('Fattura DP RENT '+f.numero_display,`<div class="box"><h2>🧾 Fattura DP RENT ${esc(f.numero_display)}</h2><p><b>${esc(f.cliente)}</b><br>Contratto: ${esc(p?.codice||codicePratica(f.prenotazione_id))}<br>Data: ${esc(dpTItDate(f.data_fattura))}<br>Stato: <b>${esc(f.stato)}</b></p><p><b>Pagamento:</b> ${esc(f.codice_pagamento||dpPayCode(f.pagamento))} - ${esc(f.pagamento_descrizione||f.pagamento||'')}<br><b>Scadenze:</b><br>${dpScheduleHtml(scad)}</p>${correctionHtml}
     <a class="btn" target="_blank" href="/noleggio/fattura/${f.id}.pdf">📄 APRI PDF</a> <a class="btn btn2" href="/fatturazione/xml/check/noleggio/${f.id}">📤 XML per Fatel</a> <a class="btn btn2" href="/note-credito/nuova?settore=NOLEGGIO&fattura_id=${f.id}">↩️ NOTA DI CREDITO</a>
-    ${f.stato!=='INVIATA_FIC'?`<a class="btn btn2" href="/noleggio/fattura/${f.id}/modifica">✏️ MODIFICA</a><form method="POST" action="/noleggio/fattura/${f.id}/annulla" style="display:inline" onsubmit="return confirm('Attesti che il documento non e MAI stato emesso, consegnato, acquisito da Fatel o trasmesso allo SdI? La cancellazione e tracciata.')"><input type="hidden" name="conferma" value="MAI_EMESSA">${dpFatelLocalEnabledV390()?`<label style="display:block;max-width:510px;margin:8px 0;font-size:13px"><input type="checkbox" name="conferma_xml_locale" value="NON_IMPORTATO_AUTOMATICO" required> Confermo che l'XML NON e stato importato in FATEL o inviato allo SdI. L'agente spostera automaticamente il file in quarantena.</label>`:``}<button class="btn" style="background:#8b0000">ELIMINA BOZZA</button></form><form method="POST" action="/noleggio/fattura/${f.id}/inviata-fic" style="display:inline" onsubmit="return confirm('Confermi che la fattura e stata emessa/inviata fiscalmente?')"><button class="btn dp-green">☁️ SEGNA INVIATA</button></form>`:''}
+    ${f.stato!=='INVIATA_FIC'?`<a class="btn btn2" href="/noleggio/fattura/${f.id}/modifica">✏️ MODIFICA</a><form method="POST" action="/noleggio/fattura/${f.id}/annulla" style="display:inline" onsubmit="return confirm('Attesti che il documento non e MAI stato emesso, consegnato, acquisito da Fatel o trasmesso allo SdI? La cancellazione e tracciata.')"><input type="hidden" name="conferma" value="MAI_EMESSA"><button class="btn" style="background:#8b0000">ELIMINA BOZZA</button></form><form method="POST" action="/noleggio/fattura/${f.id}/inviata-fic" style="display:inline" onsubmit="return confirm('Confermi che la fattura e stata emessa/inviata fiscalmente?')"><button class="btn dp-green">☁️ SEGNA INVIATA</button></form>`:''}
     <a class="btn btn2" href="/contratto/${f.prenotazione_id}/gestisci">Apri contratto</a></div>`));
 });
 
@@ -14547,29 +14539,6 @@ async function dpV377TrashRentXml(exportRow){
  }finally{clearTimeout(timeout)}
 }
 
-
-// V392 - annullamento controllato di XML FATEL locali mai importati/inviati.
-// L'agente puo spostare in quarantena solo file scaricati, verificati e non importati (attestazione operatore).
-async function dpV392CancelLocalXml(exportRow, settore, fatturaId, requestBody){
- const fileId=String(exportRow?.file_id||'');
- if(!fileId.startsWith('LOCAL:'))throw new Error('Esportazione non locale: annullamento non consentito da questa procedura');
- const expectedId='LOCAL:'+settore+':'+fatturaId;
- if(fileId!==expectedId)throw new Error('Riferimento coda FATEL diverso dal documento: cancellazione bloccata');
- if(String(requestBody?.conferma_xml_locale||'')!=='NON_IMPORTATO_AUTOMATICO')
-  throw new Error('Confermare che l XML non sia stato importato in FATEL ne inviato allo SdI');
- await dpFatelLocalEnsureV390();
- await dpFatelManualEnsureV386();
- const imported=await get('SELECT 1 AS ok FROM dp_fatel_manual_imports WHERE tipo=? AND fattura_id=?',[settore,fatturaId]);
- if(imported)throw new Error('Importazione FATEL gia confermata nel registro: cancellazione bloccata');
- const found=await all('SELECT id,stato,file_name FROM dp_fatel_local_queue WHERE tipo=? AND fattura_id=?',[settore,fatturaId]);
- if(found.length!==1)throw new Error('Coda FATEL mancante o duplicata: verifica manuale obbligatoria');
- const row=found[0];
- if(row.file_name!==exportRow.file_name||!['PENDING','DELIVERED'].includes(row.stato))
-  throw new Error('Coda FATEL non coerente o gia annullata: verifica manuale obbligatoria');
- const result=await run("UPDATE dp_fatel_local_queue SET stato='CANCELLED',local_delete_requested=1 WHERE id=? AND stato=?",[row.id,row.stato]);
- if(result?.changes!==1)throw new Error('Stato coda modificato: ripetere la verifica');
-}
-
 app.post('/noleggio/fattura/:id/annulla',async(req,res)=>{
  let driveTrashed=false;
  try{
@@ -14584,11 +14553,10 @@ app.post('/noleggio/fattura/:id/annulla',async(req,res)=>{
   const aliases=['noleggio','NOLEGGIO','N'];
   const rows=await all(`SELECT * FROM dp_xml_exports WHERE fattura_id=? AND tipo IN (?,?,?)`,[f.id,...aliases]);
   if(rows.length>1)throw new Error('Più esportazioni XML associate alla fattura: cancellazione bloccata, verifica manuale necessaria');
-  if(rows.length && !String(rows[0].file_id||'').startsWith('LOCAL:')){
+  if(rows.length){
    if(String(process.env.DP_FATEL_DELETE_TOKEN||'').length<32)throw new Error('DP_FATEL_DELETE_TOKEN non configurato su Render: nessun dato cancellato');
    if(!rows[0].file_id||!rows[0].file_name)throw new Error('XML privo di file ID o nome: nessun dato cancellato');
   }
-  await dpFatelLocalEnsureV390();
   await run('BEGIN IMMEDIATE');
   try{
    const q=await get('SELECT stato FROM noleggio_fatture WHERE id=?',[f.id]);
@@ -14596,13 +14564,13 @@ app.post('/noleggio/fattura/:id/annulla',async(req,res)=>{
    await dpInvoiceNoCollected('NOLEGGIO',f.id);
    const current=await all(`SELECT * FROM dp_xml_exports WHERE fattura_id=? AND tipo IN (?,?,?)`,[f.id,...aliases]);
    if(current.length!==rows.length||current.some((x,i)=>x.file_id!==rows[i].file_id||x.file_name!==rows[i].file_name))throw new Error('Esportazione XML cambiata: ripetere la verifica');
-   if(current.length){if(String(current[0].file_id||'').startsWith('LOCAL:'))await dpV392CancelLocalXml(current[0],'noleggio',f.id,req.body);else{await dpV377TrashRentXml(current[0]);driveTrashed=true;}}
+   if(current.length){await dpV377TrashRentXml(current[0]);driveTrashed=true;}
    await run('INSERT INTO dp_invoice_draft_cancellations(settore,fattura_id,anno,serie,numero,documento_json,attestazione) VALUES(?,?,?,?,?,?,?)',
     ['noleggio',f.id,f.anno,f.serie,f.numero,JSON.stringify(f),'MAI_EMESSA']);
    if(current.length)await run(`DELETE FROM dp_xml_exports WHERE fattura_id=? AND tipo IN (?,?,?)`,[f.id,...aliases]);
    await run('DELETE FROM noleggio_fatture WHERE id=?',[f.id]);
    await run("DELETE FROM dp_scadenze_incassi WHERE modulo='NOLEGGIO' AND fattura_id=? AND stato<>'INCASSATA'",[f.id]);
-   await run("UPDATE prenotazioni SET fattura_stato='da_fare',fattura_numero='',fattura_alert_48h_inviato=1 WHERE id=?",[f.prenotazione_id]);
+   await run("UPDATE prenotazioni SET fattura_stato='da_fare',fattura_numero='',fattura_alert_48h_inviato=0 WHERE id=?",[f.prenotazione_id]);
    await run('COMMIT');
   }catch(e){await run('ROLLBACK').catch(()=>{});throw e;}
   res.redirect('/fatture-da-fare');
@@ -14650,7 +14618,7 @@ app.post('/admin/pulisci-fatture-test',async(req,res)=>{
     await run(`DELETE FROM trasporti_fattura_ordini WHERE fattura_id IN (SELECT id FROM trasporti_fatture WHERE COALESCE(stato,'')<>'INVIATA_FIC')`);
     await run(`DELETE FROM trasporti_fatture WHERE COALESCE(stato,'')<>'INVIATA_FIC'`);
     const nr=await all(`SELECT * FROM noleggio_fatture WHERE COALESCE(stato,'')<>'INVIATA_FIC'`).catch(()=>[]);
-    for(const f of nr)await run(`UPDATE prenotazioni SET fattura_stato='da_fare',fattura_numero='',fattura_alert_48h_inviato=1 WHERE id=?`,[f.prenotazione_id]).catch(()=>{});
+    for(const f of nr)await run(`UPDATE prenotazioni SET fattura_stato='da_fare',fattura_numero='',fattura_alert_48h_inviato=0 WHERE id=?`,[f.prenotazione_id]).catch(()=>{});
     await run(`DELETE FROM noleggio_fatture WHERE COALESCE(stato,'')<>'INVIATA_FIC'`);
     await run(`DELETE FROM sqlite_sequence WHERE name IN ('trasporti_fatture','noleggio_fatture')`).catch(()=>{});
     await run('COMMIT');res.send(page('Pulizia completata',`<div class="box"><h2 class="ok">✅ Fatture di prova pulite</h2><p>Gli ordini/contratti collegati sono tornati da fatturare. Le fatture storiche importate non sono state toccate.</p><a class="btn" href="/fatturazione">Vai a fatturazione</a></div>`));
@@ -14676,175 +14644,18 @@ function dpReadServiceInvoices(){
  });
 }
 
-// V390 FATEL LOCALE: coda XML persistente, scaricata dal PC dell'ufficio via HTTPS in uscita.
-// Non esponiamo SMB/Windows su Internet. Il deposito qui NON equivale a import FATEL o invio SdI.
-async function dpFatelLocalEnsureV390(){
- await run(`CREATE TABLE IF NOT EXISTS dp_fatel_local_queue (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, tipo TEXT NOT NULL, fattura_id INTEGER NOT NULL,
-  file_name TEXT NOT NULL, xml_text TEXT NOT NULL, sha256 TEXT NOT NULL,
-  stato TEXT NOT NULL DEFAULT 'PENDING', created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-  delivered_at TEXT, UNIQUE(tipo,fattura_id))`);
- const columns=await all('PRAGMA table_info(dp_fatel_local_queue)');
- if(!columns.some(c=>c.name==='local_delete_requested'))await run('ALTER TABLE dp_fatel_local_queue ADD COLUMN local_delete_requested INTEGER NOT NULL DEFAULT 0');
- if(!columns.some(c=>c.name==='local_deleted_at'))await run('ALTER TABLE dp_fatel_local_queue ADD COLUMN local_deleted_at TEXT');
-}
-function dpFatelLocalEnabledV390(){return String(process.env.DP_FATEL_TARGET||'DRIVE').toUpperCase()==='LOCAL';}
-function dpFatelLocalReadyV390(){return dpFatelLocalEnabledV390() && String(process.env.DP_FATEL_DRIVE_MODE||'TEST').toUpperCase()==='READY';}
-async function dpFatelLocalQueueV390(tipo,id,xml,filename){
- if(!dpFatelLocalReadyV390())throw new Error('FATEL locale non attivo: impostare DP_FATEL_TARGET=LOCAL e DP_FATEL_DRIVE_MODE=READY su Render');
- const clean=String(filename||'');
- if(!/^[A-Za-z0-9_.-]{1,150}\.xml$/i.test(clean)||clean.includes('..'))throw new Error('Nome XML non sicuro');
- if(!String(xml).trim().startsWith('<?xml')&&!String(xml).trim().startsWith('<'))throw new Error('Contenuto XML non valido');
- await dpFatelLocalEnsureV390();
- const hash=crypto.createHash('sha256').update(xml,'utf8').digest('hex');
- await run('INSERT INTO dp_fatel_local_queue(tipo,fattura_id,file_name,xml_text,sha256) VALUES(?,?,?,?,?)',[tipo,id,clean,xml,hash]);
- return {id:'LOCAL:'+tipo+':'+id, file_name:clean};
-}
-function dpFatelLocalAuthorizeV390(req,res,next){
- const expected=String(process.env.DP_FATEL_LOCAL_TOKEN||'');
- const given=String(req.headers.authorization||'').replace(/^Bearer\s+/i,'');
- const a=Buffer.from(given),b=Buffer.from(expected);
- if(expected.length<32||a.length!==b.length||!crypto.timingSafeEqual(a,b))return res.status(401).json({ok:false,error:'Non autorizzato'});
- next();
-}
-app.get('/api/fatel-local/pending',dpFatelLocalAuthorizeV390,async(req,res)=>{
- try{
-  if(!dpFatelLocalEnabledV390())return res.status(503).json({ok:false,error:'FATEL locale non attivo'});
-  await dpFatelLocalEnsureV390();
-  const rows=await all("SELECT id,file_name,sha256 FROM dp_fatel_local_queue WHERE stato='PENDING' ORDER BY id ASC LIMIT 25");
-  res.set('Cache-Control','no-store').json({ok:true,items:rows});
- }catch(e){res.status(500).json({ok:false,error:e.message});}
-});
-app.get('/api/fatel-local/file/:id([0-9]+)',dpFatelLocalAuthorizeV390,async(req,res)=>{
- try{
-  const row=await get("SELECT file_name,xml_text,sha256 FROM dp_fatel_local_queue WHERE id=? AND stato='PENDING'",[req.params.id]);
-  if(!row)return res.status(404).json({ok:false,error:'XML non disponibile'});
-  res.set('Cache-Control','no-store').json({ok:true,file_name:row.file_name,sha256:row.sha256,base64:Buffer.from(row.xml_text,'utf8').toString('base64')});
- }catch(e){res.status(500).json({ok:false,error:e.message});}
-});
-app.post('/api/fatel-local/ack/:id([0-9]+)',dpFatelLocalAuthorizeV390,async(req,res)=>{
- try{
-  const hash=String(req.body?.sha256||'');
-  const row=await get('SELECT sha256,stato FROM dp_fatel_local_queue WHERE id=?',[req.params.id]);
-  if(!row||row.sha256!==hash)return res.status(409).json({ok:false,error:'Hash non corrispondente'});
-  if(row.stato!=='PENDING'&&row.stato!=='DELIVERED')return res.status(409).json({ok:false,error:'XML annullato, non confermabile'});
-  if(row.stato==='PENDING')await run("UPDATE dp_fatel_local_queue SET stato='DELIVERED',delivered_at=CURRENT_TIMESTAMP WHERE id=? AND stato='PENDING'",[req.params.id]);
-  res.json({ok:true,status:'DELIVERED_LOCAL_NOT_IMPORTED'});
- }catch(e){res.status(500).json({ok:false,error:e.message});}
-});
-// V400 - elenco minimo degli XML annullati da spostare in quarantena.
-// Solo cancellazioni esplicitamente attestate; nessuna eliminazione forzata.
-app.get('/api/fatel-local/cancellations',dpFatelLocalAuthorizeV390,async(req,res)=>{
- try{
-  if(!dpFatelLocalEnabledV390())return res.status(503).json({ok:false,error:'FATEL locale non attivo'});
-  await dpFatelLocalEnsureV390();
-  const rows=await all("SELECT id,file_name,sha256 FROM dp_fatel_local_queue WHERE stato='CANCELLED' AND local_delete_requested=1 AND local_deleted_at IS NULL ORDER BY id ASC LIMIT 25");
-  res.set('Cache-Control','no-store').json({ok:true,items:rows});
- }catch(e){res.status(500).json({ok:false,error:e.message});}
-});
-app.post('/api/fatel-local/cancel-ack/:id([0-9]+)',dpFatelLocalAuthorizeV390,async(req,res)=>{
- try{
-  const hash=String(req.body?.sha256||''),result=String(req.body?.result||'');
-  if(!['QUARANTINED','NOT_FOUND'].includes(result))return res.status(400).json({ok:false,error:'Esito non valido'});
-  await dpFatelLocalEnsureV390();
-  const r=await run("UPDATE dp_fatel_local_queue SET local_deleted_at=CURRENT_TIMESTAMP WHERE id=? AND sha256=? AND stato='CANCELLED' AND local_delete_requested=1 AND local_deleted_at IS NULL",[req.params.id,hash]);
-  if(r.changes!==1)return res.status(409).json({ok:false,error:'Accodamento modificato oppure gia confermato'});
-  res.json({ok:true,status:result});
- }catch(e){res.status(500).json({ok:false,error:e.message});}
-});
-app.get('/fatturazione/fatel-locale',async(req,res)=>{
- try{
-  await dpFatelLocalEnsureV390();
-  const rows=await all('SELECT stato,COUNT(*) AS n FROM dp_fatel_local_queue GROUP BY stato');
-  const counts=Object.fromEntries(rows.map(r=>[r.stato,r.n]));
-  res.send(page('FATEL locale',`<div class="box"><h2>FATEL locale - stato consegne</h2><p>Modalita: <b>${dpFatelLocalEnabledV390()?'LOCAL':'DRIVE (precedente)'}</b></p><p>In attesa di scaricamento PC: <b>${counts.PENDING||0}</b></p><p>Scritti sul PC (non significa importati da FATEL): <b>${counts.DELIVERED||0}</b></p><p>Accodamenti annullati: <b>${counts.CANCELLED||0}</b></p><p>Cartella destinataria sul PC: C:\\Zucchetti\\xml_attivi. Se FATEL non importa, verificare la configurazione del programma Zucchetti.</p><a class="btn" href="/fatturazione/invii">Registro invii</a></div>`));
- }catch(e){res.status(500).send(esc(e.message));}
-});
-
-// V385 — Deposito massivo controllato, NON invio allo SdI.
-// Supporta soltanto i settori per cui il generatore XML validato è già disponibile.
-app.post('/fatturazione/invii/deposita-massivo',async(req,res)=>{
- const chosen=String(req.body.documenti||'').split(',').map(x=>x.trim()).filter(Boolean);
- const unique=[...new Set(chosen)];
- const results=[];
- try{
-  if(!unique.length||unique.length>30)throw new Error('Selezionare da 1 a 30 fatture per operazione');
-  if(!dpFatelLocalReadyV390()&&!googleDriveConfigured())throw new Error('Destinazione XML non configurata');
-  const mode=String(process.env.DP_FATEL_DRIVE_MODE||'TEST').toUpperCase();
-  if(!['TEST','READY'].includes(mode))throw new Error('Modalità Drive non valida');
-  await run(`CREATE TABLE IF NOT EXISTS dp_xml_exports (tipo TEXT NOT NULL, fattura_id INTEGER NOT NULL, file_id TEXT, file_name TEXT, exported_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(tipo,fattura_id))`);
-  for(const key of unique){
-   let tempFile=null;
-   try{
-    const matched=/^(noleggio|trasporti):([1-9][0-9]*)$/.exec(key);
-    if(!matched)throw new Error('Settore non abilitato al deposito massivo');
-    const [,tipo,idText]=matched, id=Number(idText);
-    const existing=await get('SELECT file_name FROM dp_xml_exports WHERE tipo=? AND fattura_id=?',[tipo,id]);
-    if(existing){results.push({key,ok:false,message:'Già depositato: '+existing.file_name});continue;}
-    const {xml,filename}=await dpMakeInvoiceXmlV314(tipo,id);
-    const crypto=require('crypto');
-    tempFile=path.join(require('os').tmpdir(),'dp_massivo_'+crypto.randomBytes(12).toString('hex')+'.xml');
-    fs.writeFileSync(tempFile,xml,'utf8');
-    let uploaded;
-    if(mode==='READY') uploaded=dpFatelLocalReadyV390()?await dpFatelLocalQueueV390(tipo,id,xml,filename):await dpFatelAppsScriptUploadV334(tempFile,filename,'application/xml');
-    else{
-     const folder=String(process.env.DP_FATEL_DRIVE_SUBFOLDER||'DP FATTURAZIONE XML - TEST');
-     if(!folder||folder.includes('..')||folder.includes('/')||folder.includes('\\'))throw new Error('Sottocartella non valida');
-     uploaded=await uploadFileToDrive(tempFile,filename,'application/xml',folder);
-    }
-    if(!uploaded)throw new Error('Deposito XML non confermato');
-    await run('INSERT INTO dp_xml_exports(tipo,fattura_id,file_id,file_name) VALUES(?,?,?,?)',[tipo,id,uploaded.id||'',filename]);
-    results.push({key,ok:true,message:'Depositato: '+filename});
-   }catch(err){results.push({key,ok:false,message:String(err.message||err)});}
-   finally{if(tempFile){try{fs.unlinkSync(tempFile)}catch(_){}}}
-  }
-  const okay=results.filter(x=>x.ok).length;
-  return res.send(page('Esito deposito massivo',`<div class="box"><h2>Deposito massivo XML — ${esc(mode)}</h2><p><b>${okay} completati, ${results.length-okay} non completati.</b></p><p>Deposito XML NON significa acquisizione in FATEL o invio allo SdI. Controllare i documenti prima dell'importazione manuale.</p><table><tr><th>Documento</th><th>Esito</th></tr>${results.map(x=>`<tr><td>${esc(x.key)}</td><td>${x.ok?'✅':'⚠️'} ${esc(x.message)}</td></tr>`).join('')}</table><a class="btn" href="/fatturazione/invii">Torna al registro</a></div>`));
- }catch(err){return res.status(400).send(page('Deposito non avviato',`<div class="box"><h2>Operazione non avviata</h2><p>${esc(err.message)}</p><a class="btn" href="/fatturazione/invii">Torna</a></div>`));}
-});
-
-// V386: tracciamento manuale importazione FATEL, senza dichiarare ricezione SdI.
-async function dpFatelManualEnsureV386(){
- await run(`CREATE TABLE IF NOT EXISTS dp_fatel_manual_imports (
-  tipo TEXT NOT NULL, fattura_id INTEGER NOT NULL, imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  operator_note TEXT, PRIMARY KEY(tipo,fattura_id))`);
-}
-app.post('/fatturazione/invii/fatel-conferma',async(req,res)=>{
- try{
-  await dpFatelManualEnsureV386();
-  const key=String(req.body.documento||'');
-  const m=/^(noleggio|trasporti|credito|service|libere):([1-9][0-9]*)$/.exec(key);
-  if(!m)throw new Error('Documento non valido');
-  const tipo=m[1],id=Number(m[2]);
-  const exported=await get('SELECT file_name FROM dp_xml_exports WHERE tipo=? AND fattura_id=?',[tipo,id]);
-  if(!exported)throw new Error('Nessun deposito XML documentato per questa fattura');
-  const action=String(req.body.azione||'');
-  if(action==='conferma'){
-   await run('INSERT OR IGNORE INTO dp_fatel_manual_imports(tipo,fattura_id,operator_note) VALUES(?,?,?)',[tipo,id,'Confermato manualmente da operatore, senza ricevuta SdI']);
-  }else if(action==='annulla'){
-   await run('DELETE FROM dp_fatel_manual_imports WHERE tipo=? AND fattura_id=?',[tipo,id]);
-  }else throw new Error('Azione non valida');
-  res.redirect(303,'/fatturazione/invii');
- }catch(e){res.status(400).send(page('Conferma FATEL non riuscita',`<div class="box"><h2>Operazione non eseguita</h2><p>${esc(e.message)}</p><a class="btn" href="/fatturazione/invii">Torna al registro</a></div>`));}
-});
-
-// V385: registro unico e deposito massivo Drive (nessuna trasmissione SdI).
+// V321: registro informativo e simulazione selezione massiva (nessuna trasmissione).
 app.get('/fatturazione/invii',async(req,res)=>{
  try{
-  await dpFatelManualEnsureV386();
-  const [rent,tr,credit,exports,service,libere,manualImports]=await Promise.all([
+  const [rent,tr,credit,exports,service,libere]=await Promise.all([
    all(`SELECT id,numero_display,cliente,data_fattura,totale,stato,'noleggio' AS settore FROM noleggio_fatture ORDER BY id DESC LIMIT 5000`).catch(()=>[]),
    all(`SELECT id,numero_display,cliente,data_fattura,totale,stato,'trasporti' AS settore FROM trasporti_fatture ORDER BY id DESC LIMIT 5000`).catch(()=>[]),
    all(`SELECT id,numero_display,cliente,data_documento AS data_fattura,totale,stato,'credito' AS settore FROM dp_note_credito ORDER BY id DESC LIMIT 5000`).catch(()=>[]),
    all(`SELECT tipo,fattura_id,file_name,exported_at FROM dp_xml_exports`).catch(()=>[]),
    dpReadServiceInvoices(),
-   (async()=>{await dpFreeEnsure();return all("SELECT id,numero_fattura AS numero_display,cliente,data_documento AS data_fattura,totale,stato,'libere' AS settore FROM dp_fatture_libere_bozze WHERE stato IN ('REGISTRATA','PROVA') AND archiviata_at IS NULL")})(),
-   all('SELECT tipo,fattura_id,imported_at FROM dp_fatel_manual_imports').catch(()=>[])
+   (async()=>{await dpFreeEnsure();return all("SELECT id,numero_fattura AS numero_display,cliente,data_documento AS data_fattura,totale,stato,'libere' AS settore FROM dp_fatture_libere_bozze WHERE stato IN ('REGISTRATA','PROVA') AND archiviata_at IS NULL")})()
   ]);
   const exported=new Set(exports.map(x=>String(x.tipo)+':'+x.fattura_id));
-  const imported=new Set(manualImports.map(x=>String(x.tipo)+':'+x.fattura_id));
-  const localQueueRows=dpFatelLocalEnabledV390()?await (async()=>{await dpFatelLocalEnsureV390();return all('SELECT tipo,fattura_id,stato FROM dp_fatel_local_queue');})():[];
-  const localQueue=new Map(localQueueRows.map(x=>[String(x.tipo)+':'+x.fattura_id,String(x.stato)]));
   const src=[...rent,...tr,...credit,...service,...libere].sort((a,b)=>String(b.data_fattura||'').localeCompare(String(a.data_fattura||''))||b.id-a.id);
   const qSet=new Set(['noleggio','trasporti','credito','service','libere']);
   const sector=String(req.query.settore||'').toLowerCase();
@@ -14853,31 +14664,29 @@ app.get('/fatturazione/invii',async(req,res)=>{
   function state(x){
    if(/ANNULLAT|BOZZA|PROVA/i.test(String(x.stato||'')))return 'Non pronta';
    if(x.settore==='credito')return 'Da verificare TD04';
-   if(imported.has(x.settore+':'+x.id))return 'Importato FATEL (conferma manuale)';
-   if(exported.has(x.settore+':'+x.id)){if(dpFatelLocalEnabledV390()){const st=localQueue.get(x.settore+':'+x.id);return st==='PENDING'?'XML in attesa del PC':st==='DELIVERED'?'XML scaricato dal PC':st==='CANCELLED'?'XML annullato':'XML registrato, coda da verificare';}return 'XML su Drive';}
-   if(/INVIATA_FIC/i.test(String(x.stato||'')))return 'Stato esterno da verificare';
-   if(x.settore==='service')return 'XML SERVICE: controllo singolo';
+   if(x.settore==='service')return 'XML SERVICE da integrare';
    if(x.settore==='libere')return 'XML da validare';
+   if(exported.has(x.settore+':'+x.id))return 'XML su Drive';
+   if(/INVIATA_FIC/i.test(String(x.stato||'')))return 'Stato esterno da verificare';
    return 'Da verificare XML';
   }
-  const c={totale:filtered.length,da_verificare:0,drive:0,fatel:0,esterno:0,nonpronte:0,consegnate:0};
-  for(const x of filtered){let t=state(x);if(t==='Importato FATEL (conferma manuale)')c.fatel++;else if(t==='XML su Drive'||t==='XML in attesa del PC'||t==='XML scaricato dal PC'||t==='XML annullato'||t==='XML registrato, coda da verificare')c.drive++;else if(t==='Stato esterno da verificare')c.esterno++;else if(t==='Non pronta')c.nonpronte++;else c.da_verificare++;}
+  const c={totale:filtered.length,da_verificare:0,drive:0,esterno:0,nonpronte:0,consegnate:0};
+  for(const x of filtered){let t=state(x);if(t==='XML su Drive')c.drive++;else if(t==='Stato esterno da verificare')c.esterno++;else if(t==='Non pronta')c.nonpronte++;else c.da_verificare++;}
   const visible=filtered.slice(0,300);
   const rows=visible.map(x=>{
    const st=state(x),key=x.settore+':'+x.id,eligible=st==='Da verificare XML';
-   const action=exported.has(key)?`<form method="post" action="/fatturazione/invii/fatel-conferma" onsubmit="return confirm('Confermi manualmente lo stato di importazione in FATEL? Non equivale a invio o consegna SdI.')"><input type="hidden" name="documento" value="${esc(key)}"><input type="hidden" name="azione" value="${imported.has(key)?'annulla':'conferma'}"><button type="submit" class="btn btn2">${imported.has(key)?'Annulla conferma FATEL':'Conferma importazione FATEL'}</button></form>`:'';
    const dest=x.settore==='noleggio'?`/fatturazione/xml/check/noleggio/${x.id}`:x.settore==='trasporti'?`/fatturazione/xml/check/trasporti/${x.id}`:x.settore==='service'?`/fatturazione/xml/check/service/${x.id}`:x.settore==='libere'?`/fatturazione/libere/${x.id}/dettaglio`:`/note-credito/${x.id}`;
-   return `<tr><td><input aria-label="Seleziona ${esc(x.numero_display||x.id)}" type="checkbox" class="inv-select" value="${esc(key)}" ${eligible?'':'disabled'}></td><td>${esc(x.numero_display||'#'+x.id)}</td><td>${esc(x.settore.toUpperCase())}</td><td>${esc(x.cliente||'')}</td><td>${esc(x.data_fattura||'')}</td><td>€ ${euro(Number(x.totale)||0)}</td><td>${st==='Non pronta'||st==='Da verificare TD04'||st==='XML SERVICE: controllo singolo'?'<span style="color:#b42318;font-weight:bold">🔴 '+esc(st)+'</span>':st==='Importato FATEL (conferma manuale)'?'<span style="color:#19744a;font-weight:bold">🟢 Importato FATEL (manuale, non SdI)</span>':['XML su Drive','XML in attesa del PC','XML scaricato dal PC','XML annullato','XML registrato, coda da verificare'].includes(st)?'<span style="color:#19744a;font-weight:bold">🟢 '+esc(st)+' (non validato XSD)</span>':'<span style="color:#686868;font-weight:bold">⚪ '+esc(st)+'</span>'}</td><td><a href="${dest}">Apri controllo</a>${action}</td></tr>`;
+   return `<tr><td><input aria-label="Seleziona ${esc(x.numero_display||x.id)}" type="checkbox" class="inv-select" value="${esc(key)}" ${eligible?'':'disabled'}></td><td>${esc(x.numero_display||'#'+x.id)}</td><td>${esc(x.settore.toUpperCase())}</td><td>${esc(x.cliente||'')}</td><td>${esc(x.data_fattura||'')}</td><td>€ ${euro(Number(x.totale)||0)}</td><td>${st==='Non pronta'||st==='Da verificare TD04'||st==='XML SERVICE da integrare'?'<span style="color:#b42318;font-weight:bold">🔴 '+esc(st)+'</span>':st==='XML su Drive'?'<span style="color:#19744a;font-weight:bold">🟢 XML depositato (non validato XSD)</span>':'<span style="color:#686868;font-weight:bold">⚪ '+esc(st)+'</span>'}</td><td><a href="${dest}">Apri controllo</a></td></tr>`;
   }).join('');
-  res.send(page('Registro invii elettronici',`<div class="box"><h2>📤 Registro fatture elettroniche — preparazione invii</h2><p><b>Legenda:</b> 🟢 XML depositato verso FATEL (locale quando attivo), NON significa approvato fiscalmente. 🔴 Dati/documento da completare. ⚪ Da verificare. Nessuna validazione XSD/SdI ancora collegata. La conferma manuale FATEL non costituisce prova di ricezione SdI.</p><p><b>Invio disattivato:</b> nessun invio automatico a SdI è configurato. Il collegamento locale deposita soltanto XML sul PC. I conteggi rappresentano dati nel gestionale e XML predisposti per FATEL, <b>non ricevute ufficiali di consegna</b>.</p>
-    <div style="display:flex;gap:12px;flex-wrap:wrap"><div class="box"><b>Totale: ${c.totale}</b></div><div class="box"><b>Da verificare: ${c.da_verificare}</b></div><div class="box"><b>XML depositati (non confermati FATEL): ${c.drive}</b></div><div class="box"><b>Importati FATEL confermati manualmente: ${c.fatel}</b></div><div class="box"><b>Stato esterno ignoto: ${c.esterno}</b></div><div class="box"><b>Non pronte: ${c.nonpronte}</b></div><div class="box"><b>Consegnate confermate SdI: 0*</b></div></div>
+  res.send(page('Registro invii elettronici',`<div class="box"><h2>📤 Registro fatture elettroniche — preparazione invii</h2><p><b>Legenda:</b> 🟢 XML depositato su Drive, NON significa approvato fiscalmente. 🔴 Dati/documento da completare. ⚪ Da verificare. Nessuna validazione XSD/SdI ancora collegata.</p><p><b>Invio disattivato:</b> nessun invio a Fatel/SdI è configurato. I conteggi rappresentano dati nel gestionale e XML su Drive, <b>non ricevute ufficiali di consegna</b>.</p>
+    <div style="display:flex;gap:12px;flex-wrap:wrap"><div class="box"><b>Totale: ${c.totale}</b></div><div class="box"><b>Da verificare: ${c.da_verificare}</b></div><div class="box"><b>XML su Drive: ${c.drive}</b></div><div class="box"><b>Stato esterno ignoto: ${c.esterno}</b></div><div class="box"><b>Non pronte: ${c.nonpronte}</b></div><div class="box"><b>Consegnate confermate SdI: 0*</b></div></div>
     <p><small>* Non sono ancora collegati i flussi esiti SdI. Zero significa nessuna consegna verificabile dall'app, non che non siano state consegnate.</small></p>
     <form method="get"><label>Categoria descrittiva (non modifica l'intestazione)</label><select name="settore"><option value="">Tutti</option><option value="noleggio" ${sector==='noleggio'?'selected':''}>DP RENT</option><option value="trasporti" ${sector==='trasporti'?'selected':''}>TRASPORTI</option><option value="credito" ${sector==='credito'?'selected':''}>Note di credito</option><option value="service" ${sector==='service'?'selected':''}>DP SERVICE</option><option value="libere" ${sector==='libere'?'selected':''}>Fatture libere</option></select><label>Cerca cliente o numero</label><input name="cerca" value="${esc(req.query.cerca||'')}"><button class="btn">Filtra</button></form>
-    <p>Mostrate ${visible.length} fatture (massimo 300 per schermata). Il deposito massivo e disponibile solo per RENT e TRASPORTI; SERVICE e LIBERE mantengono il controllo e deposito singolo. Massimo 30 documenti per operazione.</p>
-    <button class="btn btn2" type="button" id="inv-all">Seleziona disponibili</button> <button class="btn btn2" type="button" id="inv-clear">Deseleziona</button> <button class="btn" type="button" id="inv-demo">🧪 Simula preparazione massiva (0)</button> <button class="btn btn2" type="button" id="inv-deposit">📤 Deposita selezionate in FATEL (0)</button>
+    <p>Mostrate ${visible.length} fatture (massimo 300 per schermata). Le fatture SERVICE sono visibili ma non selezionabili per invio finché non sarà validato il loro XML.</p>
+    <button class="btn btn2" type="button" id="inv-all">Seleziona disponibili</button> <button class="btn btn2" type="button" id="inv-clear">Deseleziona</button> <button class="btn" type="button" id="inv-demo">🧪 Simula preparazione massiva (0)</button>
     <p id="inv-msg" role="status" aria-live="polite"></p><a class="btn btn2" href="/fatturazione">Torna a fatturazione</a></div>
     <div class="box" style="overflow-x:auto"><table><tr><th>✓</th><th>Numero</th><th>Settore</th><th>Cliente</th><th>Data</th><th>Totale</th><th>Stato</th><th>Verifica</th></tr>${rows||'<tr><td colspan="8">Nessuna fattura trovata</td></tr>'}</table></div>
-    <script>(function(){const boxes=Array.from(document.querySelectorAll('.inv-select:not(:disabled)'));const btn=document.getElementById('inv-demo');const deposit=document.getElementById('inv-deposit');const msg=document.getElementById('inv-msg');function update(){const n=boxes.filter(x=>x.checked).length;btn.textContent='🧪 Simula preparazione massiva ('+n+')';deposit.textContent='📤 Deposita selezionate in FATEL ('+n+')';}boxes.forEach(x=>x.addEventListener('change',update));document.getElementById('inv-all').onclick=()=>{boxes.forEach(x=>x.checked=true);update();};document.getElementById('inv-clear').onclick=()=>{boxes.forEach(x=>x.checked=false);update();msg.textContent='';};btn.onclick=()=>{const checked=boxes.filter(x=>x.checked);msg.textContent=checked.length?'SIMULAZIONE: '+checked.length+' documento/i selezionati. Nessun XML generato o inviato. Invio reale non ancora configurato: servono API Fatel e lettura esiti SdI.':'Seleziona almeno una fattura.';};deposit.onclick=()=>{const selected=boxes.filter(x=>x.checked).map(x=>x.value);if(!selected.length){msg.textContent='Seleziona almeno una fattura';return;}if(selected.length>30){msg.textContent='Massimo 30 fatture per operazione';return;}if(!confirm('Depositare '+selected.length+' XML nella destinazione FATEL configurata? Non saranno inviati automaticamente allo SdI.'))return;const form=document.createElement('form');form.method='post';form.action='/fatturazione/invii/deposita-massivo';const hidden=document.createElement('input');hidden.type='hidden';hidden.name='documenti';hidden.value=selected.join(',');form.appendChild(hidden);document.body.appendChild(form);form.submit();};update();})();</script>`));
+    <script>(function(){const boxes=Array.from(document.querySelectorAll('.inv-select:not(:disabled)'));const btn=document.getElementById('inv-demo');const msg=document.getElementById('inv-msg');function update(){btn.textContent='🧪 Simula preparazione massiva ('+boxes.filter(x=>x.checked).length+')';}boxes.forEach(x=>x.addEventListener('change',update));document.getElementById('inv-all').onclick=()=>{boxes.forEach(x=>x.checked=true);update();};document.getElementById('inv-clear').onclick=()=>{boxes.forEach(x=>x.checked=false);update();msg.textContent='';};btn.onclick=()=>{const checked=boxes.filter(x=>x.checked);msg.textContent=checked.length?'SIMULAZIONE: '+checked.length+' documento/i selezionati. Nessun XML generato o inviato. Invio reale non ancora configurato: servono API Fatel e lettura esiti SdI.':'Seleziona almeno una fattura.';};update();})();</script>`));
  }catch(e){res.status(500).send(page('Invii non disponibili',`<div class="box"><h2>Registro non disponibile</h2><p>${esc(e.message)}</p><a class="btn" href="/fatturazione">Torna</a></div>`));}
 });
 
@@ -15007,14 +14816,16 @@ app.get('/fatturazione/libere/:id/xml-check-v382',async(req,res)=>{
   const u='/fatturazione/libere/'+Number(f.id);
   const registered=f.stato==='REGISTRATA';
   const send=registered&&!ex&&f.tipo_documento==='TD01'&&f.regime_iva!=='MARGINE_ANALITICO'
-    ?`<form method="post" style="display:inline" action="${u}/drive-invia" onsubmit="return confirm('Documento REGISTRATO: confermi controllo fiscale e mancata acquisizione FATEL/SdI?')"><input type="hidden" name="conferma" value="VERIFICATO_PER_DRIVE"><button class="btn" type="submit">📤 ${dpFatelLocalEnabledV390()?'DEPOSITA XML IN FATEL LOCALE':'INVIA XML A DRIVE'}</button></form>`:'';
+    ?`<form method="post" style="display:inline" action="${u}/drive-invia" onsubmit="return confirm('Documento REGISTRATO: confermi controllo fiscale, mancata acquisizione Fatel e deposito nella cartella READY?')"><input type="hidden" name="conferma" value="VERIFICATO_PER_DRIVE"><button class="btn" type="submit">📤 INVIA XML A DRIVE</button></form>`:'';
   res.send(page('Verifica XML Fattura Libera',`<div class="box"><h2>🔎 Controllo preliminare XML per Fatel</h2>
   <p><b>Cliente:</b> ${esc(f.cliente)} · <b>Documento:</b> ${registered?esc(f.numero_fattura):'BOZZA #'+Number(f.id)} · <b>Tipo:</b> ${esc(f.tipo_documento)}</p>
   <p><b>File previsto:</b> ${esc(filename)}</p>
   <p style="color:#087b35"><b>✅ Controlli preliminari superati.</b></p>
   <p><b>Attenzione:</b> non significa verifica ufficiale dell'Agenzia delle Entrate, importazione Fatel o invio SdI.</p>
-  ${ex?'<p><b>XML già depositato.</b> Verificare lo stato della coda FATEL locale.</p>':send}
-  ${!registered?'<p>Documento ancora in bozza: usa CREA FATTURA nell’archivio per assegnare un numero, poi INVIA XML A FATEL. Non si inviano bozze alla cartella di importazione.</p>':'<p>Esportazione verso FATEL locale: non equivale a importazione in FATEL o a invio allo SdI.</p>'}
+  <a class="btn btn2" href="${u}/xml-controllo-zip">⬇️ SCARICA ZIP PER CONTROLLO AGENZIA</a>
+  ${f.stato==='PROVA'&&!ex?`<form method="post" action="${u}/drive-test" style="display:inline" onsubmit="return confirm('Caricare nella cartella Drive TEST separata da Fatel?')"><input type="hidden" name="conferma" value="SOLO_TEST"><button class="btn" type="submit">📤 INVIA XML TEST A DRIVE</button></form>`:''}
+  ${ex?`<a class="btn btn2" href="${u}/drive-apri" target="_blank" rel="noopener">📁 VEDI XML SU DRIVE</a><p>XML già depositato: nessun secondo invio automatico.</p>`:send}
+  ${!registered?'<p>BOZZA: XML per controllo disponibile. Per INVIA A DRIVE occorre REGISTRA con numerazione L; poi è possibile eliminare una prova mai emessa dal dettaglio, incluso XML Drive.</p>':'<p>Fattura registrata: se si tratta di prova MAI emessa o acquisita, puoi eliminarla dal dettaglio insieme al file Drive e recuperare il numero.</p>'}
   <p><a class="btn btn2" href="${u}/dettaglio">TORNA ALLA FATTURA</a> <a class="btn btn2" href="/fatturazione/libere">ARCHIVIO FATTURE</a></p></div>`));
  }catch(e){res.status(400).send(page('XML non pronto',`<div class="box"><h2>🔴 XML non pronto</h2><p>${esc(e.message)}</p><a class="btn" href="/fatturazione/libere">Torna</a></div>`));}
 });
@@ -15067,36 +14878,55 @@ app.post('/fatturazione/libere/:id/drive-invia',async(req,res)=>{
   if(f.regime_iva==='MARGINE_ANALITICO'||f.tipo_documento!=='TD01')throw new Error('Deposito disponibile soltanto per TD01 ordinaria verificata');
   const already=await get("SELECT * FROM dp_xml_exports WHERE tipo='libere' AND fattura_id=?",[f.id]);
   if(already)throw new Error('XML già esportato: per evitare duplicati non inviamo nuovamente');
-  if(String(process.env.DP_FATEL_DRIVE_MODE||'TEST').toUpperCase()!=='READY')throw new Error('La modalità XML deve essere READY; in TEST non è consentito depositare fatture fiscali qui');
+  if(String(process.env.DP_FATEL_DRIVE_MODE||'TEST').toUpperCase()!=='READY')throw new Error('La modalità Drive deve essere READY; in TEST non è consentito depositare fatture fiscali qui');
   const xml=await dpFreePreviewXmlV340(f.id), filename=dpXmlFilenameV356(xml);
   const crypto=require('crypto'); local=path.join(require('os').tmpdir(),'dp_l_v381_'+crypto.randomBytes(10).toString('hex')+'.xml');
   fs.writeFileSync(local,xml,'utf8');
-  const r=dpFatelLocalReadyV390()?await dpFatelLocalQueueV390('libere',f.id,xml,filename):await dpFatelAppsScriptUploadV334(local,filename,'application/xml');
-  if(!r?.id)throw new Error('Deposito XML non confermato');
+  const r=await dpFatelAppsScriptUploadV334(local,filename,'application/xml');
+  if(!r?.id)throw new Error('Drive non ha confermato ID file');
   await run("INSERT INTO dp_xml_exports(tipo,fattura_id,file_id,file_name) VALUES('libere',?,?,?)",[f.id,r.id,filename]);
-  res.send(page('XML Fattura Libera',`<div class="box"><h2>✅ XML accodato per FATEL</h2><p>${esc(filename)}</p><p>${dpFatelLocalReadyV390()?'Coda FATEL locale (in attesa del PC)':'READY / DP FATTURAZIONE XML - FATEL'}. <b>Non equivale a importazione Fatel o invio SdI.</b></p>${dpFatelLocalReadyV390()?`<a class="btn" href="/fatturazione/fatel-locale">STATO FATEL LOCALE</a>`:`<a class="btn" href="/fatturazione/libere/${f.id}/drive-apri" target="_blank">VEDI XML SU DRIVE</a>`} <a class="btn btn2" href="/fatturazione/libere">ARCHIVIO</a></div>`));
- }catch(e){res.status(400).send(page('Deposito non eseguito',`<div class="box"><h2>XML non depositato / stato da verificare</h2><p>${esc(e.message)}</p><p>Se il deposito XML è riuscito ma il salvataggio nel registro è fallito, verificare la coda FATEL prima di riprovare: evitare duplicati.</p><a class="btn" href="/fatturazione/libere">Torna</a></div>`));}
+  res.send(page('XML Fattura Libera',`<div class="box"><h2>✅ XML depositato su Google Drive</h2><p>${esc(filename)}</p><p>READY / DP FATTURAZIONE XML - FATEL. <b>Non equivale a importazione Fatel o invio SdI.</b></p><a class="btn" href="/fatturazione/libere/${f.id}/drive-apri" target="_blank">VEDI XML SU DRIVE</a> <a class="btn btn2" href="/fatturazione/libere">ARCHIVIO</a></div>`));
+ }catch(e){res.status(400).send(page('Deposito non eseguito',`<div class="box"><h2>XML non depositato / stato da verificare</h2><p>${esc(e.message)}</p><p>Se il deposito su Drive è riuscito ma il salvataggio del registro locale è fallito, verificare Drive prima di riprovare: evitare duplicati.</p><a class="btn" href="/fatturazione/libere">Torna</a></div>`));}
  finally{if(local){try{fs.unlinkSync(local)}catch(_){}}}
 });
-// V398: Fatture libere - flusso essenziale e coerente con gli altri settori.
-// I vecchi endpoint TEST restano per compatibilita' con dati storici, ma non sono piu' esposti.
+// V342: unico archivio operativo, stesso schema azioni degli altri settori.
 app.get('/fatturazione/libere',async(req,res)=>{
  try{
-  await dpFreeEnsure();await dpFreeExportEnsureV381();
-  const rows=await all('SELECT * FROM dp_fatture_libere_bozze WHERE archiviata_at IS NULL ORDER BY id DESC LIMIT 300');
+  await dpFreeEnsure();
+  const showArchived=String(req.query.archiviate||'')==='1';
+  const rows=await all('SELECT * FROM dp_fatture_libere_bozze WHERE '+(showArchived?'archiviata_at IS NOT NULL':'archiviata_at IS NULL')+' ORDER BY id DESC LIMIT 300');
+  const archivedCount=(await get("SELECT COUNT(*) n FROM dp_fatture_libere_bozze WHERE archiviata_at IS NOT NULL"))?.n||0;
+  await dpFreeExportEnsureV381();
   const exports=await all("SELECT * FROM dp_xml_exports WHERE tipo='libere'");
   const exportById=new Map(exports.map(e=>[Number(e.fattura_id),e]));
   const out=rows.map(r=>{
-   const id=Number(r.id),registered=r.stato==='REGISTRATA',draft=r.stato==='BOZZA';
-   const u='/fatturazione/libere/'+id,exp=exportById.get(id);
-   const state=registered?'REGISTRATA':draft?'BOZZA':'TEST PRECEDENTE';
-   const create=(draft||r.stato==='PROVA')?`<form action="${u}/${draft?'registra':'registra-da-test'}" method="post" style="display:inline" onsubmit="return confirm('ATTENZIONE: CREA FATTURA trasforma il documento in una fattura fiscale, assegna un numero effettivo alla serie L e NON invia allo SdI. Procedere soltanto se vuoi davvero registrarla?')"><button class="btn" type="submit">🧾 CREA FATTURA</button></form>`:'';
-   const check=`<a class="btn btn2" href="${u}/xml-check-v382">🔎 CONTROLLA XML</a>`;
-   const send=registered&&!exp?`<form method="post" action="${u}/drive-invia" style="display:inline" onsubmit="return confirm('Esportare questo XML registrato nella coda FATEL locale? Verificare prima i dati fiscali. Non equivale a invio SdI.')"><input type="hidden" name="conferma" value="VERIFICATO_PER_DRIVE"><button class="btn" type="submit">📤 INVIA XML A FATEL</button></form>`:exp?'<span style="color:#087b35;font-weight:bold">XML già depositato (non equivale a invio SdI)</span>':`<span style="color:#775b17">Invio disponibile dopo CREA FATTURA</span>`;
-   const cancel=`<form method="post" action="${u}/elimina-bozza" style="display:inline-block;margin-top:8px" onsubmit="return confirm('Confermi che il documento NON e stato importato in FATEL, inviato allo SdI o fiscalmente emesso?')"><input type="hidden" name="conferma" value="MAI_EMESSA">${dpFatelLocalEnabledV390()?`<label style="display:block;max-width:510px;margin:6px 0;font-size:13px"><input type="checkbox" name="conferma_xml_locale" value="NON_IMPORTATO_AUTOMATICO" required> Confermo che l'XML NON e' stato importato in FATEL o inviato allo SdI. L'agente spostera il file locale in quarantena.</label>`:''}${registered?`<label style="display:block;font-size:13px"><input type="checkbox" required name="attestazione_fatel" value="NON_ACQUISITA"> Fattura mai emessa ne' acquisita da FATEL/SdI</label>`:''}<button class="btn btn2" type="submit">🗑 ELIMINA</button></form>`;
-   return `<tr><td>${registered?esc(r.numero_fattura):draft?'BOZZA #'+id:esc(r.numero_fattura||'TEST '+id)}</td><td>${esc(r.data_documento||'')}</td><td>${esc(r.cliente||'')}</td><td>${esc(r.settore||'')}</td><td>€ ${euro(r.totale||0)}</td><td>${state}</td><td style="min-width:310px">${create} ${check} ${send} ${cancel}</td></tr>`;
+   const id=Number(r.id),registered=r.stato==='REGISTRATA';
+   const u='/fatturazione/libere/'+id;
+   const exp=exportById.get(id);
+   const state=registered?'<span style="font-weight:800;color:#087b35">● REGISTRATA</span>':r.stato==='PROVA'?'<span style="font-weight:800;color:#2369ac">● SIMULAZIONE</span>':'<span style="font-weight:800;color:#8b6500">● BOZZA</span>';
+   return `<tr><td>${registered||r.stato==='PROVA'?esc(r.numero_fattura):'BOZZA #'+id+' (ID interno)'}</td><td>${esc(r.data_documento||'')}</td><td>${esc(r.cliente||'')}</td><td>${esc(r.settore||'')}</td><td>${esc(r.tipo_documento||'')}</td><td>€ ${euro(r.imponibile||0)}</td><td><b>€ ${euro(r.totale||0)}</b></td><td>${state}</td><td style="min-width:310px">
+    <a class="btn" href="${registered?u+'/dettaglio':u+'/modifica'}">APRI</a>
+    <a class="btn btn2" href="${u}/pdf" target="_blank" rel="noopener">PDF</a>
+    ${r.stato==='BOZZA'?`<a class="btn btn2" href="${u}/modifica">MODIFICA</a>`:''}
+    <a class="btn btn2" href="${u}/xml-check-v382">📨 XML PER FATEL (VERIFICA)</a>
+    ${exp?`<span style="font-weight:bold;color:#13824a">✅ XML SU DRIVE (non inviato SdI)</span> <a class="btn btn2" target="_blank" rel="noopener" href="${u}/drive-apri">👁 VEDI XML SU DRIVE</a>`:registered?`<form style="display:inline" method="post" action="${u}/drive-invia" onsubmit="return confirm('Confermi che questa fattura REGISTRATA e stata verificata fiscalmente e non e stata gia importata in Fatel? Inviare XML nella cartella READY?')"><input type="hidden" name="conferma" value="VERIFICATO_PER_DRIVE"><button class="btn" type="submit">📤 INVIA XML A DRIVE</button></form>`:`<span style="color:#775b17">Bozza: prima verifica XML; deposito READY soltanto dopo registrazione fiscale</span>`}
+    ${r.stato==='PROVA'&&!exp?`<form action="${u}/drive-test" method="post" style="display:inline" onsubmit="return confirm('Inviare XML SOLO nella cartella TEST, NON nella cartella Fatel READY?')"><input type="hidden" name="conferma" value="SOLO_TEST"><button class="btn" type="submit">📤 INVIA XML TEST A DRIVE</button></form>`:''}
+    ${r.stato==='PROVA'?`<form action="${u}/${showArchived?'ripristina-prova':'archivia-prova'}" method="post" style="display:inline" onsubmit="return confirm('${showArchived?'Ripristinare la simulazione nel registro?':'Archiviare questa SIMULAZIONE TEST? Sarà nascosta ma non cancellata.'}')"><button class="btn btn2" type="submit">${showArchived?'RIPRISTINA':'ARCHIVIA TEST'}</button></form>`:''}
+    ${['BOZZA','PROVA','REGISTRATA'].includes(r.stato)?`<form action="${u}/elimina-bozza" method="post" style="display:inline-block;margin-top:8px" onsubmit="return confirm('ATTENZIONE: confermi che NON e mai stata fiscalmente emessa, consegnata, importata in Fatel o trasmessa a SdI? Il file XML sara spostato nel cestino prima della cancellazione locale.')"><input type="hidden" name="conferma" value="MAI_EMESSA">${registered?`<label style="display:block;font-size:12px;max-width:270px"><input type="checkbox" required name="attestazione_fatel" value="NON_ACQUISITA"> Confermo: mai emessa, inviata o acquisita da Fatel/SdI</label>`:''}<button class="btn btn2" type="submit">🗑 ELIMINA ${registered?'FATTURA E XML DRIVE':'BOZZA'}</button></form>`:''}
+    ${r.stato==='BOZZA'?`<form action="${u}/registra-prova" method="post" style="display:inline" onsubmit="return confirm('Creare solo numerazione TEST-L, senza assegnare numerazione fiscale, senza trasmissione Fatel/SdI?')"><button class="btn" type="submit">🧪 CREA NUMERO TEST</button></form>`:''}
+    ${r.stato==='BOZZA'?`<form action="${u}/registra" method="post" style="display:inline" onsubmit="return confirm('ATTENZIONE: assegna un numero fiscale alla serie L e blocca la bozza. Procedere solo con sezionale autorizzato e DP_FREE_ISSUE_ENABLED=YES?')"><button class="btn" type="submit">REGISTRA</button></form>`:''}
+   </td></tr>`;
   }).join('');
-  res.send(page('Fatture libere',`<div class="box"><h2>🧾 FATTURE LIBERE</h2><p>CREA FATTURA → CONTROLLA XML → INVIA A FATEL. Per documenti mai emessi e mai acquisiti: ELIMINA.</p><p>La creazione del numero fiscale avviene solo con esplicita conferma. Il deposito XML non significa invio allo SdI.</p><a class="btn" href="/fatturazione/libere/nuova">＋ NUOVA FATTURA</a> <a class="btn btn2" href="/fatturazione">TORNA ALLA FATTURAZIONE</a></div><div class="box" style="overflow-x:auto"><h2>ARCHIVIO FATTURE LIBERE</h2><table><tr><th>N.</th><th>Data</th><th>Cliente</th><th>Settore</th><th>Totale</th><th>Stato</th><th>Azioni</th></tr>${out||'<tr><td colspan="7">Nessun documento</td></tr>'}</table></div>`));
+  const registered=rows.filter(x=>x.stato==='REGISTRATA').length,tests=rows.filter(x=>x.stato==='PROVA').length,drafts=rows.length-registered-tests;
+  res.send(page('Fatture libere',`<div class="box"><h2>🧾 FATTURE LIBERE — TRASPORTI DP S.R.L.</h2>
+   <p>Archivio unico dei documenti manuali: clienti dall'anagrafica comune, righe multiple, PDF e XML.</p>
+   <p><b>Bozze: ${drafts} · Simulazioni: ${tests} · Registrate: ${registered}</b> · Test archiviati: ${archivedCount}.</p>
+   <p style="color:#555">Le simulazioni si possono archiviare senza toccare fatture fiscali, numerazioni ufficiali o XML già depositati su Drive.</p>
+   <a class="btn" href="/fatturazione/libere/nuova">＋ NUOVA FATTURA LIBERA</a>
+   <a class="btn btn2" href="/fatturazione/invii">REGISTRO ELETTRONICO</a>
+   <a class="btn btn2" href="/fatturazione">FATTURAZIONE DP</a>
+   <a class="btn btn2" href="/fatturazione/libere${showArchived?'':'?archiviate=1'}">${showArchived?'VEDI DOCUMENTI ATTIVI':'VEDI TEST ARCHIVIATI ('+archivedCount+')'}</a>${!showArchived?`<form action="/fatturazione/libere/archivia-tutti-test" method="post" style="display:inline-block" onsubmit="return confirm('Nascondere TUTTE le simulazioni TEST-L dall’archivio e registro? Nessuna fattura fiscale viene cancellata.')"><button class="btn btn2" type="submit">PULISCI SIMULAZIONI TEST</button></form>`:''}</div>
+   <div class="box" style="overflow-x:auto"><h2>📚 ${showArchived?'SIMULAZIONI ARCHIVIATE':'ARCHIVIO FATTURE LIBERE'}</h2><table><tr><th>N.</th><th>Data</th><th>Cliente</th><th>Settore</th><th>Tipo</th><th>Imponibile</th><th>Totale</th><th>Stato</th><th>Azioni</th></tr>${out||'<tr><td colspan="9">Nessun documento</td></tr>'}</table></div>`));
  }catch(e){res.status(500).send(page('Fatture libere',`<div class="box"><h2>Archivio non disponibile</h2><p>${esc(e.message)}</p></div>`))}
 });
 
@@ -15132,16 +14962,14 @@ app.post('/fatturazione/libere/:id/elimina-bozza',async(req,res)=>{
   if(f.stato==='REGISTRATA' && String(req.body?.attestazione_fatel||'')!=='NON_ACQUISITA')throw new Error('Attestare esplicitamente che Fatel e SdI non hanno acquisito la fattura');
   const rows=await all("SELECT * FROM dp_xml_exports WHERE fattura_id=? AND tipo IN ('libere','LIBERE','L')",[f.id]);
   if(rows.length>1)throw new Error('Diverse esportazioni associate: verifica manuale necessaria');
-  if(rows.length&&(!rows[0].file_id||!rows[0].file_name))throw new Error('Riferimento XML incompleto: cancellazione bloccata');
-  if(rows.length&&String(rows[0].file_id).startsWith('LOCAL:')&& !/^IT[0-9]{11}_[A-Za-z0-9]{1,5}\.xml$/.test(String(rows[0].file_name)))throw new Error('Nome XML locale non valido: verifica manuale necessaria');
-  await dpFatelLocalEnsureV390();
+  if(rows.length&&(!rows[0].file_id||!rows[0].file_name))throw new Error('Identificativi Drive incompleti: cancellazione bloccata');
   await run('BEGIN IMMEDIATE');
   try{
    const q=await get('SELECT * FROM dp_fatture_libere_bozze WHERE id=?',[f.id]);
    if(!q||q.stato!==f.stato||q.numero_fattura!==f.numero_fattura)throw new Error('Fattura modificata: ripetere');
    const current=await all("SELECT * FROM dp_xml_exports WHERE fattura_id=? AND tipo IN ('libere','LIBERE','L')",[f.id]);
    if(current.length!==rows.length||current.some((x,i)=>x.file_id!==rows[i].file_id||x.file_name!==rows[i].file_name))throw new Error('Esportazione modificata: ripetere');
-   if(current.length){if(String(current[0].file_id||'').startsWith('LOCAL:'))await dpV392CancelLocalXml(current[0],'libere',f.id,req.body);else{await dpV377TrashRentXml(current[0]);driveTrashed=true;}}
+   if(current.length){await dpV377TrashRentXml(current[0]);driveTrashed=true;}
    await run('INSERT INTO dp_invoice_draft_cancellations(settore,fattura_id,anno,serie,numero,documento_json,attestazione) VALUES(?,?,?,?,?,?,?)',
     ['libere',f.id,f.anno_fattura||null,f.serie_fattura||'',f.numero_fattura||null,JSON.stringify(f),'MAI_EMESSA - NON_ACQUISITA_FATEL_SDI']);
    if(current.length)await run("DELETE FROM dp_xml_exports WHERE fattura_id=? AND tipo IN ('libere','LIBERE','L')",[f.id]);
@@ -15214,31 +15042,6 @@ app.post('/fatturazione/libere/:id/registra-prova',async(req,res)=>{
   res.redirect('/fatturazione/libere/'+f.id+'/dettaglio');
  }catch(e){res.status(400).send(page('Registrazione di prova',`<div class="box"><h2>Prova non registrata</h2><p>${esc(e.message)}</p><a class="btn" href="/fatturazione/libere">Torna</a></div>`));}
 });
-// V399: i vecchi TEST-L rimangono visibili e possono essere trasformati in fattura
-// solo con azione esplicita, applicando gli stessi controlli della registrazione ordinaria.
-app.post('/fatturazione/libere/:id/registra-da-test',async(req,res)=>{
- try{
-  await dpFreeEnsure();await dpMasterEnsure();await dpFreeExportEnsureV381();
-  const id=Number(req.params.id);
-  if(!Number.isSafeInteger(id)||id<1)throw new Error('Documento non valido');
-  const f=await get('SELECT * FROM dp_fatture_libere_bozze WHERE id=?',[id]);
-  if(!f||f.stato!=='PROVA'||f.serie_fattura!=='TEST-L'||f.archiviata_at)throw new Error('Il documento non e una simulazione TEST disponibile');
-  const exported=await get("SELECT 1 AS found FROM dp_xml_exports WHERE fattura_id=? AND tipo IN ('libere','LIBERE','L') LIMIT 1",[id]);
-  if(exported)throw new Error('Esiste gia un XML depositato: conversione bloccata');
-  if(f.tipo_documento!=='TD01'||f.regime_iva==='MARGINE_ANALITICO')throw new Error('Registrazione libera attualmente ammessa solo per TD01 ordinaria, non per regime del margine');
-  const lines=dpFreeLinesV339({righe_json:f.righe_json||JSON.stringify([{descrizione:f.descrizione,quantita:f.quantita,prezzo:f.prezzo_unitario,sconto:0,iva:f.aliquota_iva}])});
-  if(lines.some(l=>l.iva!==22))throw new Error('Aliquote speciali: registrazione non ammessa senza verifica fiscale');
-  await dpFreePreviewXmlV340(f.id);
-  if(String(process.env.DP_FREE_ISSUE_ENABLED||'')!=='YES')throw new Error('Creazione fattura non abilitata: DP_FREE_ISSUE_ENABLED deve essere YES; nessuna numerazione modificata');
-  const year=Number(String(f.data_documento||'').slice(0,4));
-  if(!Number.isSafeInteger(year)||year<2000)throw new Error('Data documento non valida');
-  const mx=await get(`SELECT MAX(CAST(SUBSTR(numero_fattura,1,INSTR(numero_fattura,'/')-1) AS INTEGER)) AS n FROM dp_fatture_libere_bozze WHERE anno_fattura=? AND serie_fattura='L'`,[year]);
-  const next=(Number(mx?.n)||0)+1, numero=`${next}/L`;
-  const r=await run(`UPDATE dp_fatture_libere_bozze SET stato='REGISTRATA',numero_fattura=?,anno_fattura=?,serie_fattura='L',emessa_at=CURRENT_TIMESTAMP WHERE id=? AND stato='PROVA' AND serie_fattura='TEST-L' AND archiviata_at IS NULL`,[numero,year,id]);
-  if(r?.changes!==1)throw new Error('Il documento e stato modificato: operazione annullata');
-  res.redirect('/fatturazione/libere/'+id+'/dettaglio');
- }catch(e){res.status(400).send(page('Creazione fattura non effettuata',`<div class="box"><h2>Fattura non creata</h2><p>${esc(e.message)}</p><a class="btn" href="/fatturazione/libere">TORNA ALL'ARCHIVIO</a></div>`));}
-});
 app.post('/fatturazione/libere/:id/registra',async(req,res)=>{
  try{
   await dpFreeEnsure();await dpMasterEnsure();
@@ -15260,13 +15063,10 @@ app.post('/fatturazione/libere/:id/registra',async(req,res)=>{
  }catch(e){res.status(400).send(page('Registrazione fattura',`<div class="box"><h2>Registrazione non effettuata</h2><p>${esc(e.message)}</p><a class="btn" href="/fatturazione/libere/${Number(req.params.id)}/modifica">Torna al documento</a></div>`));}
 });
 app.get('/fatturazione/libere/:id/dettaglio',async(req,res)=>{
- try{
-  await dpFreeEnsure();const f=await get('SELECT * FROM dp_fatture_libere_bozze WHERE id=?',[req.params.id]);if(!f)throw new Error('Documento inesistente');
-  const u='/fatturazione/libere/'+Number(f.id),registered=f.stato==='REGISTRATA';
-  res.send(page('Fattura libera',`<div class="box"><h2>${registered?'Fattura '+esc(f.numero_fattura):'Bozza n. '+Number(f.id)}</h2><p>Cliente: ${esc(f.cliente)} · € ${euro(f.totale)} · ${esc(f.data_documento)}</p>
-  <p><a class="btn btn2" href="${u}/xml-check-v382">🔎 CONTROLLA XML</a> <a class="btn btn2" href="/fatturazione/libere">ARCHIVIO FATTURE</a></p>
-  ${registered?`<form method="post" action="${u}/drive-invia" onsubmit="return confirm('Confermi il controllo fiscale e l’esportazione XML verso FATEL?')"><input type="hidden" name="conferma" value="VERIFICATO_PER_DRIVE"><button class="btn" type="submit">📤 INVIA XML A FATEL</button></form>`:`<p>Per creare la fattura fiscale usa CREA FATTURA nell'archivio.</p>`}
-  <p>Per eliminare una fattura mai emessa, mai inviata e non acquisita da FATEL, utilizza ELIMINA nell'archivio.</p></div>`));
+ try{await dpFreeEnsure();const f=await get('SELECT * FROM dp_fatture_libere_bozze WHERE id=?',[req.params.id]);if(!f)throw new Error('Documento inesistente');
+ res.send(page('Fattura libera',`<div class="box"><h2>${f.stato==='REGISTRATA'?'Fattura registrata '+esc(f.numero_fattura):f.stato==='PROVA'?'SIMULAZIONE '+esc(f.numero_fattura):'Bozza n. '+f.id}</h2><p>Cliente: ${esc(f.cliente)} · € ${euro(f.totale)} · ${esc(f.data_documento)}</p><p>Settore: ${esc(f.settore)} · Tipo: ${esc(f.tipo_documento)}</p><p><a class="btn" href="/fatturazione/libere/${f.id}/pdf" target="_blank">📄 APRI PDF</a> <a class="btn btn2" href="/fatturazione/libere/${f.id}/xml-check-v382">📨 XML PER FATEL (VERIFICA)</a> ${f.stato==='BOZZA'?`<a class="btn btn2" href="/fatturazione/libere/${f.id}/modifica">✏️ MODIFICA</a>`:''} <a class="btn btn2" href="/fatturazione/libere">ARCHIVIO FATTURE</a></p>
+ ${['BOZZA','PROVA','REGISTRATA'].includes(f.stato)?`<form method="POST" action="/fatturazione/libere/${f.id}/elimina-bozza" onsubmit="return confirm('Confermi: fattura mai emessa, consegnata o importata Fatel/SdI? Eliminare anche XML Drive se presente?')"><input type="hidden" name="conferma" value="MAI_EMESSA">${f.stato==='REGISTRATA'?'<label><input type="checkbox" required name="attestazione_fatel" value="NON_ACQUISITA"> Confermo che non è stata mai fiscalmente emessa né acquisita da Fatel/SdI</label>':''}<button class="btn" type="submit">🗑 ELIMINA FATTURA DI PROVA E XML SU DRIVE</button></form>`:''}
+ <p><b>Importante:</b> la verifica XML e il deposito su Drive non equivalgono a importazione Fatel o invio SdI. Gestisci INVIA / VEDI XML nella schermata di verifica o nell'archivio.</p></div>`));
  }catch(e){res.status(404).send(page('Errore',`<div class="box">${esc(e.message)}</div>`));}
 });
 // V346: PDF fatture libere allineato al layout RENT, intestazione generale neutra.
@@ -15412,7 +15212,6 @@ app.post('/fatturazione/drive-fatel/test-scrittura',async(req,res)=>{
 });
 
 app.get('/fatturazione/drive-fatel',async(req,res)=>{
- if(dpFatelLocalEnabledV390())return res.redirect(302,'/fatturazione/fatel-locale');
  const id=String(process.env.DP_FATEL_FOLDER_ID||'').trim();
  const mode=String(process.env.DP_FATEL_DRIVE_MODE||'TEST').toUpperCase();
  const link=id?`https://drive.google.com/drive/folders/${encodeURIComponent(id)}`:'';
@@ -15442,7 +15241,7 @@ app.get('/fatturazione/drive-fatel',async(req,res)=>{
 });
 
 app.get('/fatturazione', async(req,res)=>{
-  const rent=await get(`SELECT COUNT(*) tot FROM prenotazioni WHERE (COALESCE(fattura_stato,'')='da_fare' OR (COALESCE(nexi_stato,'')='pagato' AND COALESCE(fattura_stato,'') NOT IN ('emessa','fatturata','pronta_fic','archiviata'))) AND COALESCE(fattura_stato,'')<>'archiviata'`).catch(()=>({tot:0}));
+  const rent=await get(`SELECT COUNT(*) tot FROM prenotazioni WHERE (COALESCE(fattura_stato,'')='da_fare' OR (COALESCE(nexi_stato,'')='pagato' AND COALESCE(fattura_stato,'') NOT IN ('emessa','fatturata')))`).catch(()=>({tot:0}));
   const serviceCount=(await dpReadServiceInvoices().catch(()=>[])).length;
   const tr=await get(`SELECT COUNT(*) tot,COALESCE(SUM(prezzo),0) totale FROM trasporti_ordini WHERE stato IN ('CONSEGNATO','DA_FATTURARE') AND (COALESCE(num_fattura,'')='' OR COALESCE(num_fattura,'0')='0')`).catch(()=>({tot:0,totale:0}));
   res.send(page('Fatturazione DP',`
@@ -15484,9 +15283,9 @@ app.get('/fatturazione', async(req,res)=>{
    <p class="dp-fatt-section-note">REGISTRO E COLLEGAMENTO</p>
    <section class="dp-fatt-tools">
     <a class="dp-fatt-register" href="/fatturazione/invii"><span style="font-size:34px">📤</span><span><strong>Registro fatture elettroniche</strong><small>Tutti i settori · Contatori · Verifica XML · Preparazione invii</small></span></a>
-    <a class="dp-fatt-folder" href="/fatturazione/fatel-locale">📁 Stato XML FATEL locale</a>
+    <a class="dp-fatt-folder" href="/fatturazione/drive-fatel">📁 Cartella XML Fatel</a>
    </section>
-   <p class="dp-fatt-warning">Trasferimento XML verso FATEL locale disponibile se configurato; l'invio allo SdI e l'esito fiscale restano gestiti separatamente.</p>
+   <p class="dp-fatt-warning">Invio Fatel/SdI non ancora attivo: nessun documento viene trasmesso da questa pagina.</p>
    <div style="text-align:center;margin-top:16px"><a class="btn btn2" href="/">🏠 Torna a DP Gestionale</a></div>
   </div>`));
 });
@@ -16132,11 +15931,11 @@ app.get('/fatturazione/xml/check/:tipo/:id([0-9]+)',async(req,res)=>{
       <p><b>Attenzione:</b> non è ancora una validazione ufficiale XSD/SdI. Verificare
       righe, aliquote, natura IVA e dati fiscali prima di usare il file.</p>
       <a class="btn btn2" href="/fatturazione/xml/anteprima-zip/${tipo}/${id}">⬇️ Scarica ZIP per controllo Agenzia (XML con nome corretto)</a>
-      ${saved?`<p>⚠️ <b>XML già esportato:</b> ${esc(saved.file_name)}. Il file XML già depositato potrebbe contenere una versione precedente della fattura (ad esempio TD01 prima del cambio a TD24). Lo ZIP di verifica NON aggiorna il file già depositato.</p>
+      ${saved?`<p>⚠️ <b>XML già esportato:</b> ${esc(saved.file_name)}. Il file presente su Drive potrebbe contenere una versione precedente della fattura (ad esempio TD01 prima del cambio a TD24). Lo ZIP di verifica NON aggiorna Drive.</p>
       ${saved.file_id && /^[A-Za-z0-9_-]{15,}$/.test(String(saved.file_id)) ? `<a class="btn btn2" target="_blank" rel="noopener noreferrer" href="https://drive.google.com/file/d/${encodeURIComponent(saved.file_id)}/view">📂 APRI XML SU DRIVE</a>`:''}`:
-      `<a class="btn btn2" href="/fatturazione/xml/${tipo}/${id}">📤 Conferma esportazione XML a FATEL</a>`}
+      `<a class="btn btn2" href="/fatturazione/xml/${tipo}/${id}">📤 Conferma esportazione XML su Drive</a>`}
       ${tipo==='trasporti'?`<a class="btn btn2" href="/trasporti/fattura/${Number(id)}">🧾 APRI FATTURA ${esc(f.numero_display||f.numero||'')}</a>
-      ${String(f.stato||'').toUpperCase()==='PRONTA_FIC'?`<form method="POST" action="/trasporti/fattura/${Number(id)}/annulla" style="display:inline" onsubmit="return confirm('Solo per una BOZZA MAI EMESSA, CONSEGNATA, IMPORTATA in Fatel o INVIATA a SdI. Confermi la cancellazione della bozza e lo spostamento dell XML locale in quarantena?')"><input type="hidden" name="conferma" value="MAI_EMESSA">${dpFatelLocalEnabledV390()?`<label style="display:block;max-width:510px;margin:8px 0;font-size:13px"><input type="checkbox" name="conferma_xml_locale" value="NON_IMPORTATO_AUTOMATICO" required> Confermo che l'XML NON e stato importato in FATEL o inviato allo SdI. L'agente spostera automaticamente il file in quarantena.</label>`:``}<button class="btn" style="background:#8b0000" type="submit">🗑️ ELIMINA BOZZA E XML</button></form>`:''}`:''}
+      ${String(f.stato||'').toUpperCase()==='PRONTA_FIC'?`<form method="POST" action="/trasporti/fattura/${Number(id)}/annulla" style="display:inline" onsubmit="return confirm('Solo per una BOZZA MAI EMESSA, CONSEGNATA, IMPORTATA in Fatel o INVIATA a SdI. Confermi la richiesta di eliminazione e lo spostamento dell XML nel cestino Drive?')"><input type="hidden" name="conferma" value="MAI_EMESSA"><button class="btn" style="background:#8b0000" type="submit">🗑️ ELIMINA BOZZA E XML DRIVE</button></form>`:''}`:''}
       <a class="btn" href="${back}">Torna alle fatture</a></div>`));
   }catch(e){
     res.status(400).send(page('Controllo XML',`<div class="box">
@@ -16210,7 +16009,7 @@ app.get('/fatturazione/xml/:tipo/:id([0-9]+)',async(req,res)=>{
   await run(`CREATE TABLE IF NOT EXISTS dp_xml_exports (tipo TEXT NOT NULL, fattura_id INTEGER NOT NULL, file_id TEXT, file_name TEXT, exported_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(tipo,fattura_id))`);
   const existing=await get('SELECT * FROM dp_xml_exports WHERE tipo=? AND fattura_id=?',[req.params.tipo,f.id]);
   if(existing)return res.status(409).send(page('XML già esportato',`<div class="box"><h2>XML già esportato</h2><p>File: ${esc(existing.file_name)}. Per evitare doppie importazioni non viene creato un secondo XML.</p><a href="/fatturazione" class="btn">Torna</a></div>`));
-  if(!dpFatelLocalReadyV390()&&!googleDriveConfigured())throw new Error('Google Drive non configurato: verificare credenziali o Apps Script');
+  if(!googleDriveConfigured())throw new Error('Google Drive non configurato: verificare credenziali o Apps Script');
   const crypto=require('crypto');
   const tempFile=path.join(require('os').tmpdir(),`dp_xml_${crypto.randomBytes(12).toString('hex')}.xml`);
   try{
@@ -16223,14 +16022,14 @@ app.get('/fatturazione/xml/:tipo/:id([0-9]+)',async(req,res)=>{
    if(mode==='READY'){
      // Con READY l'XML viene depositato esattamente nella cartella Fatel tramite Apps Script.
      // Verificare correttezza XML e procedura Zucchetti prima di attivare READY.
-     result=dpFatelLocalReadyV390()?await dpFatelLocalQueueV390(req.params.tipo,f.id,xml,filename):await dpFatelAppsScriptUploadV334(tempFile,filename,'application/xml');
+     result=await dpFatelAppsScriptUploadV334(tempFile,filename,'application/xml');
    }else{
      if(!process.env.DRIVE_WEBAPP_URL||!process.env.GOOGLE_DRIVE_FOLDER_ID)throw new Error('Apps Script Drive non configurato per test');
      result=await uploadFileToDrive(tempFile,filename,'application/xml',folder);
    }
-   if(!result)throw new Error('Deposito XML non confermato');
+   if(!result)throw new Error('Caricamento Google Drive non confermato');
    await run('INSERT INTO dp_xml_exports(tipo,fattura_id,file_id,file_name) VALUES(?,?,?,?)',[req.params.tipo,f.id,result.id||'',filename]);
-   res.send(page('XML per FATEL',`<div class="box"><h2>✅ XML accodato per FATEL</h2><p>${esc(filename)}</p><p>Destinazione: ${dpFatelLocalReadyV390()?'Coda FATEL locale (in attesa del PC)':('Google Drive '+mode+' / '+folder)}. Non significa ancora che Fatel lo abbia importato o inviato allo SDI.</p>${result.webViewLink?`<a class="btn" href="${esc(result.webViewLink)}" target="_blank">Apri in Drive</a>`:''}<a class="btn btn2" href="/fatturazione">Torna</a></div>`));
+   res.send(page('XML su Drive',`<div class="box"><h2>✅ XML salvato su Google Drive</h2><p>${esc(filename)}</p><p>Deposito Google Drive: ${esc(mode)} / ${esc(mode==='READY'?'DP FATTURAZIONE XML - FATEL':folder)}. Non significa ancora che Fatel lo abbia importato o inviato allo SDI.</p>${result.webViewLink?`<a class="btn" href="${esc(result.webViewLink)}" target="_blank">Apri in Drive</a>`:''}<a class="btn btn2" href="/fatturazione">Torna</a></div>`));
   }finally{try{fs.unlinkSync(tempFile);}catch(_){}}
  }catch(e){res.status(400).send(page('Export XML non riuscito',`<div class="box"><h2>XML non esportato</h2><p>${esc(e.message)}</p><a class="btn btn2" href="/fatturazione">Torna</a></div>`));}
 });
