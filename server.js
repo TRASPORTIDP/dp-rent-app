@@ -4560,7 +4560,7 @@ async function dpMasterFindDuplicate(d,excludeId=0){
   if(!keys.size)return null;
   // I valori possono provenire da importazioni con spazi, prefisso IT e punteggiatura.
   // Controlla tutte le anagrafiche; NON cancella o fonde mai i record esistenti.
-  const rows=await all('SELECT id,ragione_sociale,nome,cognome,piva,codice_fiscale FROM dp_clienti_master');
+  const rows=await all('SELECT id,ragione_sociale,nome,cognome,piva,codice_fiscale,eliminato_at FROM dp_clienti_master WHERE eliminato_at IS NULL');
   return rows.find(x=>Number(x.id)!==Number(excludeId) && dpMasterDuplicateKeys(x).some(k=>keys.has(k)))||null;
 }
 function dpMasterDuplicateWarning(x){
@@ -4588,8 +4588,11 @@ async function dpMasterEnsure(){
     banca_cliente TEXT,banca_codice TEXT,banca_conto TEXT,banca_abi TEXT,banca_cab TEXT,banca_paese TEXT,
     banca_cin_eur TEXT,banca_cin_it TEXT,banca_valuta TEXT,banca_bic TEXT,banca_iban TEXT,banca_bban TEXT,banca_pec TEXT,banca_note TEXT,
     note TEXT,rent_cliente_id INTEGER,trasporto_cliente_id INTEGER,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    eliminato_at TEXT
   )`);
+  // Migrazione compatibile con gli archivi esistenti.
+  await run(`ALTER TABLE dp_clienti_master ADD COLUMN eliminato_at TEXT`).catch(e=>{if(!/duplicate column/i.test(String(e.message)))throw e;});
 
   // Indici: accelerano ricerca e impediscono che lo stesso record sorgente venga duplicato.
   await run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_dp_master_rent_id ON dp_clienti_master(rent_cliente_id) WHERE rent_cliente_id IS NOT NULL`).catch(()=>{});
@@ -4726,19 +4729,21 @@ app.get('/clienti-azienda',async(req,res)=>{
   try{
     await dpMasterEnsure();
     const q=dpMasterNorm(req.query.q); const like=`%${q}%`;
+    const archivio=String(req.query.archivio||'')==='1';
+    const filtro=archivio?'eliminato_at IS NOT NULL':'eliminato_at IS NULL';
     const rows=q
-      ? await all(`SELECT * FROM dp_clienti_master WHERE ragione_sociale LIKE ? OR nome LIKE ? OR cognome LIKE ? OR codice LIKE ? OR piva LIKE ? OR codice_fiscale LIKE ? OR telefono LIKE ? OR citta LIKE ? ORDER BY ragione_sociale LIMIT 500`,[like,like,like,like,like,like,like,like])
-      : await all(`SELECT * FROM dp_clienti_master ORDER BY ragione_sociale LIMIT 500`);
-    const tot=await get(`SELECT COUNT(*) AS n FROM dp_clienti_master`).catch(()=>({n:rows.length}));
-    const allFiscal=await all('SELECT id,piva,codice_fiscale FROM dp_clienti_master');
+      ? await all(`SELECT * FROM dp_clienti_master WHERE ${filtro} AND (ragione_sociale LIKE ? OR nome LIKE ? OR cognome LIKE ? OR codice LIKE ? OR piva LIKE ? OR codice_fiscale LIKE ? OR telefono LIKE ? OR citta LIKE ?) ORDER BY ragione_sociale LIMIT 500`,[like,like,like,like,like,like,like,like])
+      : await all(`SELECT * FROM dp_clienti_master WHERE ${filtro} ORDER BY ragione_sociale LIMIT 500`);
+    const tot=await get(`SELECT COUNT(*) AS n FROM dp_clienti_master WHERE ${filtro}`).catch(()=>({n:rows.length}));
+    const allFiscal=await all('SELECT id,piva,codice_fiscale FROM dp_clienti_master WHERE eliminato_at IS NULL');
     const counts=new Map();
     for(const c of allFiscal){for(const k of dpMasterDuplicateKeys(c))counts.set(k,(counts.get(k)||0)+1);}
     const trs=rows.map(x=>{
       const name=dpMasterVisibleName(x);
       const duplicate=dpMasterDuplicateKeys(x).some(k=>(counts.get(k)||0)>1);
-      return `<tr><td>${esc(x.codice||'')}</td><td><b>${name?esc(name):'<span style="color:#b00020">⚠️ NOME MANCANTE</span>'}</b>${duplicate?'<div style="color:#b00020;font-weight:bold">⚠️ CODICE FISCALE / P.IVA DUPLICATI</div>':''}</td><td>${esc(x.piva||'')}<br>${esc(x.codice_fiscale||'')}</td><td>${esc(x.citta||'')} ${esc(x.provincia||'')}</td><td>${esc(x.telefono||'')}</td><td>${esc(x.codice_iva||'-')}</td><td>${esc(x.codice_pagamento||'-')}</td><td>${x.banca_iban?esc(x.banca_iban):'-'}</td><td><a class="btn" href="/clienti-azienda/${x.id}">Apri</a><a class="btn btn2" href="/clienti-azienda/${x.id}/modifica">Modifica</a></td></tr>`;
+      return `<tr><td>${esc(x.codice||'')}</td><td><b>${name?esc(name):'<span style="color:#b00020">⚠️ NOME MANCANTE</span>'}</b>${duplicate?'<div style="color:#b00020;font-weight:bold">⚠️ CODICE FISCALE / P.IVA DUPLICATI</div>':''}</td><td>${esc(x.piva||'')}<br>${esc(x.codice_fiscale||'')}</td><td>${esc(x.citta||'')} ${esc(x.provincia||'')}</td><td>${esc(x.telefono||'')}</td><td>${esc(x.codice_iva||'-')}</td><td>${esc(x.codice_pagamento||'-')}</td><td>${x.banca_iban?esc(x.banca_iban):'-'}</td><td><a class="btn" href="/clienti-azienda/${x.id}">Apri</a><a class="btn btn2" href="/clienti-azienda/${x.id}/modifica">Modifica</a>${archivio?`<a class="btn btn2" href="/clienti-azienda/${x.id}/ripristina">Ripristina</a>`:`<a class="btn" style="background:#961c1c" href="/clienti-azienda/${x.id}/elimina">Elimina</a>`}</td></tr>`;
     }).join('');
-    res.send(page('Clienti aziendali',`<div class="box"><h2>👥 CLIENTI - ANAGRAFICA UNICA</h2><p><b>${Number(tot?.n||0)}</b> clienti condivisi tra <b>Noleggio, Trasporti e Officina</b>.</p><form><input name="q" value="${esc(q)}" placeholder="Cliente, P.IVA, C.F., telefono, città"><button>Cerca</button></form><a class="btn" href="/clienti-azienda/nuovo">＋ Nuovo cliente</a><a class="btn btn2" href="/">DP Gestionale</a></div><div class="box" style="overflow:auto"><table><tr><th>Codice</th><th>Cliente</th><th>P.IVA / CF</th><th>Località</th><th>Telefono</th><th>IVA</th><th>Pagamento</th><th>IBAN</th><th></th></tr>${trs||'<tr><td colspan="9">Nessun cliente</td></tr>'}</table></div>`));
+    res.send(page('Clienti aziendali',`<div class="box"><h2>👥 CLIENTI - ANAGRAFICA UNICA ${archivio?'(ARCHIVIO ELIMINATI)':''}</h2><p><b>${Number(tot?.n||0)}</b> clienti condivisi tra <b>Noleggio, Trasporti e Officina</b>.</p><form><input type="hidden" name="archivio" value="${archivio?1:0}"><input name="q" value="${esc(q)}" placeholder="Cliente, P.IVA, C.F., telefono, città"><button>Cerca</button></form><a class="btn" href="/clienti-azienda/nuovo">＋ Nuovo cliente</a><a class="btn btn2" href="/">DP Gestionale</a> <a class="btn btn2" href="/clienti-azienda${archivio?'':'?archivio=1'}">${archivio?'Clienti attivi':'Archivio eliminati'}</a></div><div class="box" style="overflow:auto"><table><tr><th>Codice</th><th>Cliente</th><th>P.IVA / CF</th><th>Località</th><th>Telefono</th><th>IVA</th><th>Pagamento</th><th>IBAN</th><th></th></tr>${trs||'<tr><td colspan="9">Nessun cliente</td></tr>'}</table></div>`));
   }catch(e){
     console.error('V308 clienti azienda:',e);
     res.status(500).send(page('Errore clienti',`<div class="box"><h2 class="bad">Errore apertura clienti</h2><pre>${esc(e.message||String(e))}</pre><a class="btn btn2" href="/">Dashboard</a></div>`));
@@ -4758,7 +4763,53 @@ app.post('/clienti-azienda',async(req,res)=>{
 });
 app.get('/clienti-azienda/:id',async(req,res)=>{
   await dpMasterEnsure();const c=await get(`SELECT * FROM dp_clienti_master WHERE id=?`,[req.params.id]);if(!c)return res.redirect('/clienti-azienda');
-  res.send(page('Scheda cliente',`<div class="box"><h2>👥 ${esc(dpMasterVisibleName(c)||'NOME MANCANTE — MODIFICARE')}</h2><p><b>P.IVA:</b> ${esc(c.piva||'')} &nbsp; <b>CF:</b> ${esc(c.codice_fiscale||'')}</p><p><b>Telefono:</b> ${esc(c.telefono||'')} &nbsp; <b>Email:</b> ${esc(c.email||'')}</p><p><b>PEC / SDI:</b> ${esc(c.pec||'')} / ${esc(c.sdi||'')}</p><hr><p><b>Codice IVA:</b> ${esc(c.codice_iva||'-')}</p><p><b>Pagamento:</b> ${esc(c.codice_pagamento||'-')}</p><p><b>Banca:</b> ${esc(c.banca_cliente||'-')}</p><p><b>IBAN:</b> ${esc(c.banca_iban||'-')}</p><p><a class="btn" href="/clienti-azienda/${c.id}/modifica">✏️ Modifica</a><a class="btn btn2" href="/clienti-azienda">Torna clienti</a></p></div>`));
+  res.send(page('Scheda cliente',`<div class="box"><h2>👥 ${esc(dpMasterVisibleName(c)||'NOME MANCANTE — MODIFICARE')}</h2><p><b>P.IVA:</b> ${esc(c.piva||'')} &nbsp; <b>CF:</b> ${esc(c.codice_fiscale||'')}</p><p><b>Telefono:</b> ${esc(c.telefono||'')} &nbsp; <b>Email:</b> ${esc(c.email||'')}</p><p><b>PEC / SDI:</b> ${esc(c.pec||'')} / ${esc(c.sdi||'')}</p><hr><p><b>Codice IVA:</b> ${esc(c.codice_iva||'-')}</p><p><b>Pagamento:</b> ${esc(c.codice_pagamento||'-')}</p><p><b>Banca:</b> ${esc(c.banca_cliente||'-')}</p><p><b>IBAN:</b> ${esc(c.banca_iban||'-')}</p><p><a class="btn" href="/clienti-azienda/${c.id}/modifica">✏️ Modifica</a><a class="btn btn2" href="/clienti-azienda">Torna clienti</a> ${c.eliminato_at?`<a class="btn" href="/clienti-azienda/${c.id}/ripristina">Ripristina</a>`:`<a class="btn" style="background:#961c1c" href="/clienti-azienda/${c.id}/elimina">Elimina</a>`}</p></div>`));
+});
+// V386 - Eliminazione reversibile dell'anagrafica unica, senza perdere contratti e fatture.
+// Le righe nelle tabelle RENT/TRASPORTI rimangono intatte e gli import automatici
+// non ricreano il cliente eliminato, poiche' il record master mantiene i collegamenti.
+app.get('/clienti-azienda/:id/elimina',async(req,res)=>{
+  try{
+    await dpMasterEnsure();
+    const c=await get('SELECT * FROM dp_clienti_master WHERE id=?',[req.params.id]);
+    if(!c)return res.redirect('/clienti-azienda');
+    if(c.eliminato_at)return res.redirect('/clienti-azienda?archivio=1');
+    const refs=[];
+    const candidates=[['prenotazioni','cliente_id',c.rent_cliente_id,'Noleggi / prenotazioni'],['noleggio_fatture','cliente_id',c.rent_cliente_id,'Fatture noleggio'],['trasporti_fatture','cliente_id',c.trasporto_cliente_id,'Fatture trasporti']];
+    for(const [table,col,id,label] of candidates){
+      if(!id)continue;
+      try{const x=await get(`SELECT COUNT(*) AS n FROM ${table} WHERE ${col}=?`,[id]);if(Number(x?.n)>0)refs.push(`${label}: ${Number(x.n)}`);}catch(e){console.log('V386 controllo riferimento',table,e.message);}
+    }
+    res.send(page('Elimina cliente',`<div class="box"><h2>⚠️ Eliminare dall'elenco ${esc(dpMasterVisibleName(c)||'questo cliente')}?</h2>
+      <p>Il cliente viene <b>rimosso dall'elenco attivo</b> ma conservato nell'archivio eliminati. Contratti, fatture, documenti e collegamenti storici non vengono cancellati.</p>
+      ${refs.length?`<p class="notice"><b>Collegamenti rilevati:</b> ${refs.map(esc).join(' — ')}</p>`:'<p>Nessun collegamento rilevato nei controlli principali; eventuali altri dati rimangono comunque conservati.</p>'}
+      <form method="POST" action="/clienti-azienda/${Number(c.id)}/elimina"><button style="background:#961c1c">Conferma eliminazione dall'elenco</button>
+      <a class="btn btn2" href="/clienti-azienda/${Number(c.id)}">Annulla</a></form></div>`));
+  }catch(e){res.status(500).send(page('Errore eliminazione',`<div class="box"><p>${esc(e.message)}</p></div>`));}
+});
+app.post('/clienti-azienda/:id/elimina',async(req,res)=>{
+  try{
+    await dpMasterEnsure();
+    await run('UPDATE dp_clienti_master SET eliminato_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND eliminato_at IS NULL',[req.params.id]);
+    res.redirect('/clienti-azienda');
+  }catch(e){res.status(500).send(page('Errore eliminazione',`<div class="box"><p>${esc(e.message)}</p></div>`));}
+});
+app.get('/clienti-azienda/:id/ripristina',async(req,res)=>{
+  await dpMasterEnsure();
+  const c=await get('SELECT * FROM dp_clienti_master WHERE id=?',[req.params.id]);
+  if(!c)return res.redirect('/clienti-azienda?archivio=1');
+  res.send(page('Ripristina cliente',`<div class="box"><h2>Ripristinare ${esc(dpMasterVisibleName(c)||'cliente')}?</h2><form method="POST" action="/clienti-azienda/${Number(c.id)}/ripristina"><button>Conferma ripristino</button> <a class="btn btn2" href="/clienti-azienda?archivio=1">Annulla</a></form></div>`));
+});
+app.post('/clienti-azienda/:id/ripristina',async(req,res)=>{
+  try{
+    await dpMasterEnsure();
+    const c=await get('SELECT * FROM dp_clienti_master WHERE id=?',[req.params.id]);
+    if(!c)return res.redirect('/clienti-azienda?archivio=1');
+    const other=await dpMasterFindDuplicate(c,c.id);
+    if(other&&!other.eliminato_at)return res.status(409).send(page('Duplicato',dpMasterDuplicateWarning(other)));
+    await run('UPDATE dp_clienti_master SET eliminato_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?',[c.id]);
+    res.redirect('/clienti-azienda/'+c.id);
+  }catch(e){res.status(500).send(page('Errore ripristino',`<div class="box"><p>${esc(e.message)}</p></div>`));}
 });
 app.get('/clienti-azienda/:id/modifica',async(req,res)=>{await dpMasterEnsure();const c=await get(`SELECT * FROM dp_clienti_master WHERE id=?`,[req.params.id]);if(!c)return res.redirect('/clienti-azienda');res.send(dpMasterForm(c,`/clienti-azienda/${c.id}/modifica`,'Modifica cliente aziendale'));});
 app.post('/clienti-azienda/:id/modifica',async(req,res)=>{
