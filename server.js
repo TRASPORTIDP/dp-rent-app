@@ -4572,6 +4572,63 @@ function dpMasterSelect(name,value,rows,placeholder){
 }
 
 let DP_MASTER_SEED_PROMISE = null;
+let DP_MASTER_CODES_PROMISE = null;
+// V387: numerazione unica persistente. I codici gia' presenti (anche archiviati) non si riutilizzano.
+async function dpMasterAssignMissingCodes(){
+  await run('BEGIN IMMEDIATE');
+  try{
+    const allCodes=await all("SELECT codice FROM dp_clienti_master WHERE codice IS NOT NULL AND TRIM(codice)<>''");
+    const sourceCodes=await all("SELECT codice FROM trasporti_clienti WHERE codice IS NOT NULL AND TRIM(codice)<>''").catch(()=>[]);
+    let max=0; const used=new Set();
+    for(const x of [...allCodes,...sourceCodes]){
+      const c=String(x.codice||'').trim(); if(c)used.add(c);
+      if(/^\d+$/.test(c))max=Math.max(max,Number(c));
+    }
+    const missing=await all("SELECT id FROM dp_clienti_master WHERE codice IS NULL OR TRIM(codice)='' ORDER BY id");
+    for(const c of missing){
+      let code; do{ max++;code=String(max).padStart(6,'0'); }while(used.has(code));
+      await run("UPDATE dp_clienti_master SET codice=? WHERE id=? AND (codice IS NULL OR TRIM(codice)='')",[code,c.id]);
+      used.add(code);
+    }
+    await run('COMMIT');
+  }catch(e){await run('ROLLBACK').catch(()=>{});throw e;}
+}
+// V387: verifica documenti prima dell'archiviazione, non solo avviso.
+async function dpMasterDocumentLinks(c){
+  const refs=[];let unverifiable=false;
+  const checks=[
+    ['prenotazioni','cliente_id',c.rent_cliente_id,'Prenotazioni / contratti RENT'],
+    ['noleggio_fatture','cliente_id',c.rent_cliente_id,'Fatture RENT'],
+    ['ordini_lavoro','cliente_id',c.rent_cliente_id,'Ordini officina'],
+    ['trasporti_fatture','cliente_id',c.trasporto_cliente_id,'Fatture trasporti'],
+    ['dp_fatture_libere_bozze','cliente_id',c.id,'Fatture libere / bozze']
+  ];
+  for(const [table,col,id,label] of checks){
+    if(!id)continue;
+    try{
+      const exists=await get("SELECT name FROM sqlite_master WHERE type='table' AND name=?",[table]);
+      if(!exists)continue;
+      const columns=await all(`PRAGMA table_info(${table})`);
+      if(!columns.some(x=>x.name===col)){unverifiable=true;continue;}
+      const r=await get(`SELECT COUNT(*) n FROM ${table} WHERE ${col}=?`,[id]);
+      if(Number(r?.n||0)>0)refs.push(label+': '+Number(r.n));
+    }catch(e){unverifiable=true;console.error('V387 verifica documenti',table,e);}
+  }
+  // Ordini trasporto storici: spesso collegati per nome anziche' per ID.
+  // Coincidenza nominale = controllo prudenziale: richiedere verifica manuale.
+  const name=String(dpMasterVisibleName(c)||'').trim();
+  if(name){
+    try{
+      const table=await get("SELECT name FROM sqlite_master WHERE type='table' AND name='trasporti_ordini'");
+      if(table){
+        const r=await get('SELECT COUNT(*) n FROM trasporti_ordini WHERE UPPER(TRIM(cliente))=UPPER(?)',[name]);
+        if(Number(r?.n||0)>0)refs.push('Ordini trasporto (nome corrispondente): '+Number(r.n));
+      }
+    }catch(e){unverifiable=true;console.error('V387 controllo ordini trasporto',e);}
+  }
+  return {refs,unverifiable,blocked:refs.length>0||unverifiable};
+}
+
 
 async function dpMasterEnsure(){
   // V308: questa funzione deve essere VELOCE.
@@ -4664,6 +4721,10 @@ async function dpMasterEnsure(){
   // Non aspettiamo migrazioni lente ad ogni apertura pagina.
   // Alla prima apertura aspettiamo solo il seed bulk (2 query SQL).
   await DP_MASTER_SEED_PROMISE;
+  if(!DP_MASTER_CODES_PROMISE){
+    DP_MASTER_CODES_PROMISE=dpMasterAssignMissingCodes().catch(e=>{DP_MASTER_CODES_PROMISE=null;throw e;});
+  }
+  await DP_MASTER_CODES_PROMISE;
 }
 
 async function dpMasterSyncOne(id){
@@ -4695,7 +4756,7 @@ function dpMasterForm(c={},action='/clienti-azienda',title='Cliente'){
   return page(title,`<div class="box"><h2>👥 ${esc(title)}</h2><p class="notice"><b>Anagrafica unica aziendale:</b> questi dati vengono usati da DP RENT, DP TRASPORTI e DP SERVICE.</p>
   <form method="POST" action="${esc(action)}">
   <div class="grid">
-    <div><label>Codice cliente</label><input name="codice" value="${v('codice')}"></div>
+    <div><label>Codice cliente</label><input name="codice" value="${v('codice')}" ${c.id?'':'readonly placeholder="Automatico al salvataggio"'}></div>
     <div><label>Tipo cliente</label><select name="tipo_cliente"><option value="azienda" ${String(c.tipo_cliente||'azienda')==='azienda'?'selected':''}>Azienda</option><option value="privato" ${c.tipo_cliente==='privato'?'selected':''}>Privato</option></select></div>
     <div class="full"><label>Ragione sociale / Nome cliente</label><input name="ragione_sociale" value="${v('ragione_sociale')}" required></div>
     <div><label>Nome</label><input name="nome" value="${v('nome')}"></div><div><label>Cognome</label><input name="cognome" value="${v('cognome')}"></div>
@@ -4756,14 +4817,16 @@ app.post('/clienti-azienda',async(req,res)=>{
     if(!dpMasterVisibleName(d))return res.status(400).send(dpMasterForm(d,'/clienti-azienda','Nuovo cliente: inserire nome o ragione sociale'));
     const duplicate=await dpMasterFindDuplicate(d);
     if(duplicate)return res.status(409).send(page('Cliente già presente',dpMasterDuplicateWarning(duplicate)));
+    d.codice=''; // V387: il numero e assegnato dal server, mai dal browser per un nuovo cliente.
     const cols=Object.keys(d), vals=Object.values(d);
     const r=await run(`INSERT INTO dp_clienti_master(${cols.join(',')},updated_at) VALUES(${cols.map(()=>'?').join(',')},CURRENT_TIMESTAMP)`,vals);
+    await dpMasterAssignMissingCodes();
     await dpMasterSyncOne(r.lastID);res.redirect('/clienti-azienda/'+r.lastID);
   }catch(e){console.error('V385 insert cliente:',e);res.status(500).send(page('Errore cliente',`<div class="box"><h2>Cliente non salvato</h2><p>${esc(e.message||String(e))}</p><a class="btn" href="/clienti-azienda">Torna ai clienti</a></div>`));}
 });
 app.get('/clienti-azienda/:id',async(req,res)=>{
   await dpMasterEnsure();const c=await get(`SELECT * FROM dp_clienti_master WHERE id=?`,[req.params.id]);if(!c)return res.redirect('/clienti-azienda');
-  res.send(page('Scheda cliente',`<div class="box"><h2>👥 ${esc(dpMasterVisibleName(c)||'NOME MANCANTE — MODIFICARE')}</h2><p><b>P.IVA:</b> ${esc(c.piva||'')} &nbsp; <b>CF:</b> ${esc(c.codice_fiscale||'')}</p><p><b>Telefono:</b> ${esc(c.telefono||'')} &nbsp; <b>Email:</b> ${esc(c.email||'')}</p><p><b>PEC / SDI:</b> ${esc(c.pec||'')} / ${esc(c.sdi||'')}</p><hr><p><b>Codice IVA:</b> ${esc(c.codice_iva||'-')}</p><p><b>Pagamento:</b> ${esc(c.codice_pagamento||'-')}</p><p><b>Banca:</b> ${esc(c.banca_cliente||'-')}</p><p><b>IBAN:</b> ${esc(c.banca_iban||'-')}</p><p><a class="btn" href="/clienti-azienda/${c.id}/modifica">✏️ Modifica</a><a class="btn btn2" href="/clienti-azienda">Torna clienti</a> ${c.eliminato_at?`<a class="btn" href="/clienti-azienda/${c.id}/ripristina">Ripristina</a>`:`<a class="btn" style="background:#961c1c" href="/clienti-azienda/${c.id}/elimina">Elimina</a>`}</p></div>`));
+  res.send(page('Scheda cliente',`<div class="box"><h2>👥 ${esc(dpMasterVisibleName(c)||'NOME MANCANTE — MODIFICARE')}</h2><p><b>Codice cliente:</b> ${esc(c.codice||'Non assegnato')}</p><p><b>P.IVA:</b> ${esc(c.piva||'')} &nbsp; <b>CF:</b> ${esc(c.codice_fiscale||'')}</p><p><b>Telefono:</b> ${esc(c.telefono||'')} &nbsp; <b>Email:</b> ${esc(c.email||'')}</p><p><b>PEC / SDI:</b> ${esc(c.pec||'')} / ${esc(c.sdi||'')}</p><hr><p><b>Codice IVA:</b> ${esc(c.codice_iva||'-')}</p><p><b>Pagamento:</b> ${esc(c.codice_pagamento||'-')}</p><p><b>Banca:</b> ${esc(c.banca_cliente||'-')}</p><p><b>IBAN:</b> ${esc(c.banca_iban||'-')}</p><p><a class="btn" href="/clienti-azienda/${c.id}/modifica">✏️ Modifica</a><a class="btn btn2" href="/clienti-azienda">Torna clienti</a> ${c.eliminato_at?`<a class="btn" href="/clienti-azienda/${c.id}/ripristina">Ripristina</a>`:`<a class="btn" style="background:#961c1c" href="/clienti-azienda/${c.id}/elimina">Elimina</a>`}</p></div>`));
 });
 // V386 - Eliminazione reversibile dell'anagrafica unica, senza perdere contratti e fatture.
 // Le righe nelle tabelle RENT/TRASPORTI rimangono intatte e gli import automatici
@@ -4774,22 +4837,22 @@ app.get('/clienti-azienda/:id/elimina',async(req,res)=>{
     const c=await get('SELECT * FROM dp_clienti_master WHERE id=?',[req.params.id]);
     if(!c)return res.redirect('/clienti-azienda');
     if(c.eliminato_at)return res.redirect('/clienti-azienda?archivio=1');
-    const refs=[];
-    const candidates=[['prenotazioni','cliente_id',c.rent_cliente_id,'Noleggi / prenotazioni'],['noleggio_fatture','cliente_id',c.rent_cliente_id,'Fatture noleggio'],['trasporti_fatture','cliente_id',c.trasporto_cliente_id,'Fatture trasporti']];
-    for(const [table,col,id,label] of candidates){
-      if(!id)continue;
-      try{const x=await get(`SELECT COUNT(*) AS n FROM ${table} WHERE ${col}=?`,[id]);if(Number(x?.n)>0)refs.push(`${label}: ${Number(x.n)}`);}catch(e){console.log('V386 controllo riferimento',table,e.message);}
-    }
+    const audit=await dpMasterDocumentLinks(c);
+    const refs=audit.refs;
     res.send(page('Elimina cliente',`<div class="box"><h2>⚠️ Eliminare dall'elenco ${esc(dpMasterVisibleName(c)||'questo cliente')}?</h2>
       <p>Il cliente viene <b>rimosso dall'elenco attivo</b> ma conservato nell'archivio eliminati. Contratti, fatture, documenti e collegamenti storici non vengono cancellati.</p>
-      ${refs.length?`<p class="notice"><b>Collegamenti rilevati:</b> ${refs.map(esc).join(' — ')}</p>`:'<p>Nessun collegamento rilevato nei controlli principali; eventuali altri dati rimangono comunque conservati.</p>'}
-      <form method="POST" action="/clienti-azienda/${Number(c.id)}/elimina"><button style="background:#961c1c">Conferma eliminazione dall'elenco</button>
-      <a class="btn btn2" href="/clienti-azienda/${Number(c.id)}">Annulla</a></form></div>`));
+      ${audit.blocked?`<p class="notice"><b>Archiviazione BLOCCATA.</b> ${refs.length?refs.map(esc).join(' — '):''} ${audit.unverifiable?'Uno o piu controlli non sono verificabili: intervento manuale richiesto.':''}</p>`:'<p>Nessun documento collegato rilevato nei controlli previsti. I dati nei sistemi esterni (es. FATEL/Drive) non possono essere verificati qui.</p>'}
+      ${audit.blocked?'':`<form method="POST" action="/clienti-azienda/${Number(c.id)}/elimina"><button style="background:#961c1c">Conferma eliminazione dall\'elenco</button>`}
+      <a class="btn btn2" href="/clienti-azienda/${Number(c.id)}">${audit.blocked?'Torna al cliente':'Annulla'}</a>${audit.blocked?'':'</form>'}</div>`));
   }catch(e){res.status(500).send(page('Errore eliminazione',`<div class="box"><p>${esc(e.message)}</p></div>`));}
 });
 app.post('/clienti-azienda/:id/elimina',async(req,res)=>{
   try{
     await dpMasterEnsure();
+    const c=await get('SELECT * FROM dp_clienti_master WHERE id=? AND eliminato_at IS NULL',[req.params.id]);
+    if(!c)return res.redirect('/clienti-azienda');
+    const audit=await dpMasterDocumentLinks(c);
+    if(audit.blocked)return res.status(409).send(page('Archiviazione bloccata',`<div class="box"><h2>Cliente NON eliminato</h2><p>Ci sono documenti collegati oppure verifiche incomplete.</p><p>${audit.refs.map(esc).join(' — ')}</p><a class="btn" href="/clienti-azienda/${Number(c.id)}">Torna al cliente</a></div>`));
     await run('UPDATE dp_clienti_master SET eliminato_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND eliminato_at IS NULL',[req.params.id]);
     res.redirect('/clienti-azienda');
   }catch(e){res.status(500).send(page('Errore eliminazione',`<div class="box"><p>${esc(e.message)}</p></div>`));}
@@ -4823,6 +4886,7 @@ app.post('/clienti-azienda/:id/modifica',async(req,res)=>{
       const sameExisting=dpMasterDuplicateKeys(current||{}).some(k=>dpMasterDuplicateKeys(d).includes(k) && dpMasterDuplicateKeys(duplicate).includes(k));
       if(!sameExisting)return res.status(409).send(page('Cliente già presente',dpMasterDuplicateWarning(duplicate)));
     }
+    if(d.codice){const same=await get('SELECT id FROM dp_clienti_master WHERE codice=? AND id<>?',[d.codice,req.params.id]);if(same)throw new Error('Codice cliente gia assegnato a un altro cliente');}
     const cols=Object.keys(d),vals=Object.values(d);
     await run(`UPDATE dp_clienti_master SET ${cols.map(k=>`${k}=?`).join(',')},updated_at=CURRENT_TIMESTAMP WHERE id=?`,[...vals,req.params.id]);
     await dpMasterSyncOne(req.params.id);res.redirect('/clienti-azienda/'+req.params.id);
