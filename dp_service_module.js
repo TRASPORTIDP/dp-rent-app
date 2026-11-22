@@ -608,7 +608,7 @@ function dpPdfHeader(doc, tipo, numeroLabel, dataLabel){
   doc.rect(0,H-5,W,5).fill('#e20d17');
 }
 
-function dpPdfFooter(doc){
+function dpPdfFooter(doc, includeInvoicePrivacy=false){
   const W=doc.page.width,H=doc.page.height;
   doc.rect(0,H-54,W,54).fill('#0b0c0e');
   doc.rect(0,H-54,7,54).fill('#d40000');
@@ -617,6 +617,10 @@ function dpPdfFooter(doc){
   doc.rect(W-27,H-54,27,54).fill('#e31b23');
   doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(8).text('DP SERVICE  •  LA TUA AUTO IN BUONE MANI',42,H-39);
   doc.font('Helvetica').fontSize(7.5).text(`${DP_SERVICE_AZIENDA.tel}  •  ${DP_SERVICE_AZIENDA.email}  •  ${DP_SERVICE_AZIENDA.web}`,42,H-25);
+  if(includeInvoicePrivacy){
+    doc.fillColor('#ffffff').font('Helvetica').fontSize(5.5)
+      .text('TRASPORTI DP S.r.l., titolare del trattamento, tratta i dati ai sensi del Reg. UE 2016/679 (GDPR). Informativa: www.trasportidp.com',42,H-12,{width:W-94,lineBreak:false});
+  }
 }
 
 function dpDrawServicePdf(doc, tipo, numeroLabel, dataLabel, d, extra={}){
@@ -667,7 +671,7 @@ function dpDrawServicePdf(doc, tipo, numeroLabel, dataLabel, d, extra={}){
   }
   tableHeader();
   for(const r of righe){
-    if(y>684){ dpPdfFooter(doc); doc.addPage(); dpPdfHeader(doc,tipo,numeroLabel,dataLabel); y=184; tableHeader(); }
+    if(y>684){ dpPdfFooter(doc, String(tipo).toUpperCase().startsWith('FATTURA')); doc.addPage(); dpPdfHeader(doc,tipo,numeroLabel,dataLabel); y=184; tableHeader(); }
     const imp=(Number(r.quantita)||0)*(Number(r.prezzo_unitario)||0);
     const vals=[r.tipo||'',r.descrizione||'',String(Number(r.quantita)||0),dpEuro(r.prezzo_unitario),`${Number(r.iva)||22}%`,dpEuro(imp)];
     const rh=30;
@@ -677,7 +681,7 @@ function dpDrawServicePdf(doc, tipo, numeroLabel, dataLabel, d, extra={}){
     y+=rh;
   }
   y+=16;
-  if(y>620){ dpPdfFooter(doc); doc.addPage(); dpPdfHeader(doc,tipo,numeroLabel,dataLabel); y=196; }
+  if(y>620){ dpPdfFooter(doc, String(tipo).toUpperCase().startsWith('FATTURA')); doc.addPage(); dpPdfHeader(doc,tipo,numeroLabel,dataLabel); y=196; }
   const tx=L+W-235;
   doc.roundedRect(tx,y,235,92,6).fillAndStroke('#f5f5f5','#cccccc');
   doc.fillColor('#222').font('Helvetica').fontSize(9).text('Imponibile',tx+12,y+14); doc.text(dpEuro(calc.imponibile),tx+118,y+14,{width:102,align:'right'});
@@ -694,7 +698,7 @@ function dpDrawServicePdf(doc, tipo, numeroLabel, dataLabel, d, extra={}){
   }else{
     doc.fillColor('#d70b12').font('Helvetica-BoldOblique').fontSize(15).text('La tua auto in buone mani.',L,y+30,{width:tx-L-15});
   }
-  dpPdfFooter(doc);
+  dpPdfFooter(doc, String(tipo).toUpperCase().startsWith('FATTURA'));
 }
 
 

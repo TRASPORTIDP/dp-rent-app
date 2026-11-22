@@ -14425,6 +14425,7 @@ app.get('/trasporti/fattura/:id.pdf',async(req,res)=>{
       T('SOLUZIONI PER FLOTTE',300,y+17,130,6.5,'Helvetica-Bold','#fff','center');
       T('0744 817108  •  logistica@trasportidp.com',405,y+14,105,6.4,'Helvetica-Bold','#fff','center');
       T('TRASPORTO AUTO IN TUTTA ITALIA',405,y+32,105,6.6,'Helvetica-Bold','#fff','center');
+      T('TRASPORTI DP S.r.l., titolare del trattamento, tratta i dati ai sensi del Reg. UE 2016/679 (GDPR). Informativa: www.trasportidp.com',20,y+51,W-120,5.25,'Helvetica','#fff');
     }
 
     let idx=0;
@@ -15270,6 +15271,7 @@ app.get('/fatturazione/libere/:id/pdf',async(req,res)=>{
   doc.rect(W-78,fy,26,H-fy).fill(GREEN);doc.rect(W-52,fy,26,H-fy).fill('#fff');doc.rect(W-26,fy,26,H-fy).fill(RED);
   T('TRASPORTI DP S.R.L.',25,fy+17,193,8,'Helvetica-Bold','#fff');T('0744 817108 - info@trasportidp.com',232,fy+17,276,7,'Helvetica-Bold','#fff');
   T(final?'CONSEGNA SDI NON VERIFICATA':'DOCUMENTO DI PROVA - NON INVIARE',25,fy+37,474,7,'Helvetica-Bold','#fff');
+  T('TRASPORTI DP S.r.l., titolare del trattamento, tratta i dati ai sensi del Reg. UE 2016/679 (GDPR). Informativa: www.trasportidp.com',25,fy+51,W-120,5.25,'Helvetica','#fff');
   doc.end();
  }catch(e){if(!res.headersSent)res.status(500).send('PDF non disponibile: '+e.message);else res.end();}
 });
