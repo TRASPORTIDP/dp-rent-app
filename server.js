@@ -3325,7 +3325,7 @@ async function generaPdfContratto(id, opts = {}) {
   const conducente1PatNum = hasConducente1Manuale ? safe(p.conducente1_patente_numero || '') : patNum;
   const conducente1PatScad = hasConducente1Manuale ? safe(p.conducente1_patente_scadenza || '') : patScad;
   const conducente1Cat = hasConducente1Manuale ? safe(p.conducente1_categoria_patente || '') : catPat;
-  const conducente2Nome = safe(p.conducente2 || `${safe(p.conducente2_nome,'')} ${safe(p.conducente2_cognome,'')}`.trim());
+  const conducente2Nome = safe(`${safe(p.conducente2_nome,'')} ${safe(p.conducente2_cognome,'')}`.trim() || p.conducente2 || '');
   const conducente2DocNum = safe(p.conducente2_doc_numero || '');
   const conducente2DocScad = safe(p.conducente2_doc_scadenza || '');
   const conducente2PatNum = safe(p.conducente2_patente_numero || p.conducente2_patente || p.patente2 || '');
@@ -3338,8 +3338,12 @@ async function generaPdfContratto(id, opts = {}) {
   const kmExtraRientro = Math.max(0, Number(p.km_extra_rientro || 0));
   const extraRientroIvato = dpMoneyNum(p.supplemento_km_rientro || 0);
   const baseTotale = dpMoneyNum(p.totale || 0);
-  const totaleFinale = p.totale_finale ? dpMoneyNum(p.totale_finale) : v188TotaleFinale(baseTotale, extraRientroIvato);
   const tariffaManualeAttiva = String(p.prezzo_manual_enabled || '').toLowerCase() === 'si' || dpMoneyNum(p.prezzo_manual_totale) > 0;
+  // V386: il prezzo manuale e' il TOTALE FINALE concordato, non una base a cui sommare di nuovo i km.
+  const totaleFinale = tariffaManualeAttiva && dpMoneyNum(p.prezzo_manual_totale) > 0
+    ? dpMoneyNum(p.prezzo_manual_totale)
+    : ((p.totale_finale !== null && p.totale_finale !== undefined && String(p.totale_finale).trim() !== '')
+      ? dpMoneyNum(p.totale_finale) : v188TotaleFinale(baseTotale, extraRientroIvato));
   const indirizzoAz = safe(`${p.fatt_indirizzo || p.indirizzo_fatturazione || p.azienda_indirizzo || ''} ${p.fatt_cap || p.cap_fatturazione || p.azienda_cap || ''} ${p.fatt_citta || p.citta_fatturazione || p.azienda_citta || ''} ${p.fatt_provincia || p.provincia_fatturazione || p.azienda_provincia || ''}`);
   const pecSdi = safe(`${p.pec || ''}${p.pec && p.sdi ? ' | ' : ''}${p.sdi || ''}`);
   const cauzioneRichiestaPdf = String(p.cauzione_richiesta || 'si').toLowerCase() === 'si';
@@ -3367,6 +3371,8 @@ async function generaPdfContratto(id, opts = {}) {
   if (conducente2Nome || conducente2DocNum || conducente2PatNum) {
     conducentiRows.push(['Conducente 2', conducente2Nome]);
     if (p.conducente2_cf) conducentiRows.push(['CF 2', p.conducente2_cf]);
+    if (p.conducente2_data_nascita) conducentiRows.push(['Nascita 2', itDate(p.conducente2_data_nascita)]);
+    if (p.conducente2_recapito) conducentiRows.push(['Telefono 2', p.conducente2_recapito]);
     conducentiRows.push(['Doc. 2', `${conducente2DocNum}${conducente2DocScad ? ' scad. ' + itDate(conducente2DocScad) : ''}`]);
     conducentiRows.push(['Patente 2', `${conducente2PatNum}${conducente2PatScad ? ' scad. ' + itDate(conducente2PatScad) : ''}`]);
     if (conducente2Cat) conducentiRows.push(['Cat. 2', conducente2Cat]);
@@ -3387,7 +3393,7 @@ async function generaPdfContratto(id, opts = {}) {
   econRows.push(['Extra orario', `${euroTxt(p.extra_fuori_orario)} + IVA`]);
   econRows.push(['Extra km preventivo', `${euroTxt(p.extra_km)} + IVA`]);
   econRows.push(['Extra km rientro', kmExtraRientro > 0 ? `${kmExtraRientro} km - ${euroTxt(extraRientroIvato)} IVA incl.` : '-']);
-  if (tariffaManualeAttiva) econRows.push(['Tariffa manuale', `${euroTxt(p.prezzo_manual_totale || baseTotale)} IVA incl.`]);
+  if (tariffaManualeAttiva) econRows.push(['Totale concordato (extra inclusi)', `${euroTxt(p.prezzo_manual_totale || baseTotale)} IVA incl.`]);
   else { econRows.push(['Imponibile', euroTxt(p.imponibile)]); econRows.push(['IVA 22%', euroTxt(p.iva)]); econRows.push(['Noleggio automatico', `${euroTxt(baseTotale)} IVA incl.`]); }
   // V313: la cauzione compare nel riepilogo SOLO se realmente ricevuta.
   // Sotto l'importo viene indicato chiaramente il metodo usato.
@@ -4560,7 +4566,7 @@ async function dpMasterFindDuplicate(d,excludeId=0){
   if(!keys.size)return null;
   // I valori possono provenire da importazioni con spazi, prefisso IT e punteggiatura.
   // Controlla tutte le anagrafiche; NON cancella o fonde mai i record esistenti.
-  const rows=await all('SELECT id,ragione_sociale,nome,cognome,piva,codice_fiscale,eliminato_at FROM dp_clienti_master WHERE eliminato_at IS NULL');
+  const rows=await all('SELECT id,ragione_sociale,nome,cognome,piva,codice_fiscale FROM dp_clienti_master');
   return rows.find(x=>Number(x.id)!==Number(excludeId) && dpMasterDuplicateKeys(x).some(k=>keys.has(k)))||null;
 }
 function dpMasterDuplicateWarning(x){
@@ -4572,63 +4578,6 @@ function dpMasterSelect(name,value,rows,placeholder){
 }
 
 let DP_MASTER_SEED_PROMISE = null;
-let DP_MASTER_CODES_PROMISE = null;
-// V387: numerazione unica persistente. I codici gia' presenti (anche archiviati) non si riutilizzano.
-async function dpMasterAssignMissingCodes(){
-  await run('BEGIN IMMEDIATE');
-  try{
-    const allCodes=await all("SELECT codice FROM dp_clienti_master WHERE codice IS NOT NULL AND TRIM(codice)<>''");
-    const sourceCodes=await all("SELECT codice FROM trasporti_clienti WHERE codice IS NOT NULL AND TRIM(codice)<>''").catch(()=>[]);
-    let max=0; const used=new Set();
-    for(const x of [...allCodes,...sourceCodes]){
-      const c=String(x.codice||'').trim(); if(c)used.add(c);
-      if(/^\d+$/.test(c))max=Math.max(max,Number(c));
-    }
-    const missing=await all("SELECT id FROM dp_clienti_master WHERE codice IS NULL OR TRIM(codice)='' ORDER BY id");
-    for(const c of missing){
-      let code; do{ max++;code=String(max).padStart(6,'0'); }while(used.has(code));
-      await run("UPDATE dp_clienti_master SET codice=? WHERE id=? AND (codice IS NULL OR TRIM(codice)='')",[code,c.id]);
-      used.add(code);
-    }
-    await run('COMMIT');
-  }catch(e){await run('ROLLBACK').catch(()=>{});throw e;}
-}
-// V387: verifica documenti prima dell'archiviazione, non solo avviso.
-async function dpMasterDocumentLinks(c){
-  const refs=[];let unverifiable=false;
-  const checks=[
-    ['prenotazioni','cliente_id',c.rent_cliente_id,'Prenotazioni / contratti RENT'],
-    ['noleggio_fatture','cliente_id',c.rent_cliente_id,'Fatture RENT'],
-    ['ordini_lavoro','cliente_id',c.rent_cliente_id,'Ordini officina'],
-    ['trasporti_fatture','cliente_id',c.trasporto_cliente_id,'Fatture trasporti'],
-    ['dp_fatture_libere_bozze','cliente_id',c.id,'Fatture libere / bozze']
-  ];
-  for(const [table,col,id,label] of checks){
-    if(!id)continue;
-    try{
-      const exists=await get("SELECT name FROM sqlite_master WHERE type='table' AND name=?",[table]);
-      if(!exists)continue;
-      const columns=await all(`PRAGMA table_info(${table})`);
-      if(!columns.some(x=>x.name===col)){unverifiable=true;continue;}
-      const r=await get(`SELECT COUNT(*) n FROM ${table} WHERE ${col}=?`,[id]);
-      if(Number(r?.n||0)>0)refs.push(label+': '+Number(r.n));
-    }catch(e){unverifiable=true;console.error('V387 verifica documenti',table,e);}
-  }
-  // Ordini trasporto storici: spesso collegati per nome anziche' per ID.
-  // Coincidenza nominale = controllo prudenziale: richiedere verifica manuale.
-  const name=String(dpMasterVisibleName(c)||'').trim();
-  if(name){
-    try{
-      const table=await get("SELECT name FROM sqlite_master WHERE type='table' AND name='trasporti_ordini'");
-      if(table){
-        const r=await get('SELECT COUNT(*) n FROM trasporti_ordini WHERE UPPER(TRIM(cliente))=UPPER(?)',[name]);
-        if(Number(r?.n||0)>0)refs.push('Ordini trasporto (nome corrispondente): '+Number(r.n));
-      }
-    }catch(e){unverifiable=true;console.error('V387 controllo ordini trasporto',e);}
-  }
-  return {refs,unverifiable,blocked:refs.length>0||unverifiable};
-}
-
 
 async function dpMasterEnsure(){
   // V308: questa funzione deve essere VELOCE.
@@ -4645,11 +4594,8 @@ async function dpMasterEnsure(){
     banca_cliente TEXT,banca_codice TEXT,banca_conto TEXT,banca_abi TEXT,banca_cab TEXT,banca_paese TEXT,
     banca_cin_eur TEXT,banca_cin_it TEXT,banca_valuta TEXT,banca_bic TEXT,banca_iban TEXT,banca_bban TEXT,banca_pec TEXT,banca_note TEXT,
     note TEXT,rent_cliente_id INTEGER,trasporto_cliente_id INTEGER,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    eliminato_at TEXT
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP
   )`);
-  // Migrazione compatibile con gli archivi esistenti.
-  await run(`ALTER TABLE dp_clienti_master ADD COLUMN eliminato_at TEXT`).catch(e=>{if(!/duplicate column/i.test(String(e.message)))throw e;});
 
   // Indici: accelerano ricerca e impediscono che lo stesso record sorgente venga duplicato.
   await run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_dp_master_rent_id ON dp_clienti_master(rent_cliente_id) WHERE rent_cliente_id IS NOT NULL`).catch(()=>{});
@@ -4721,10 +4667,6 @@ async function dpMasterEnsure(){
   // Non aspettiamo migrazioni lente ad ogni apertura pagina.
   // Alla prima apertura aspettiamo solo il seed bulk (2 query SQL).
   await DP_MASTER_SEED_PROMISE;
-  if(!DP_MASTER_CODES_PROMISE){
-    DP_MASTER_CODES_PROMISE=dpMasterAssignMissingCodes().catch(e=>{DP_MASTER_CODES_PROMISE=null;throw e;});
-  }
-  await DP_MASTER_CODES_PROMISE;
 }
 
 async function dpMasterSyncOne(id){
@@ -4756,7 +4698,7 @@ function dpMasterForm(c={},action='/clienti-azienda',title='Cliente'){
   return page(title,`<div class="box"><h2>👥 ${esc(title)}</h2><p class="notice"><b>Anagrafica unica aziendale:</b> questi dati vengono usati da DP RENT, DP TRASPORTI e DP SERVICE.</p>
   <form method="POST" action="${esc(action)}">
   <div class="grid">
-    <div><label>Codice cliente</label><input name="codice" value="${v('codice')}" ${c.id?'':'readonly placeholder="Automatico al salvataggio"'}></div>
+    <div><label>Codice cliente</label><input name="codice" value="${v('codice')}"></div>
     <div><label>Tipo cliente</label><select name="tipo_cliente"><option value="azienda" ${String(c.tipo_cliente||'azienda')==='azienda'?'selected':''}>Azienda</option><option value="privato" ${c.tipo_cliente==='privato'?'selected':''}>Privato</option></select></div>
     <div class="full"><label>Ragione sociale / Nome cliente</label><input name="ragione_sociale" value="${v('ragione_sociale')}" required></div>
     <div><label>Nome</label><input name="nome" value="${v('nome')}"></div><div><label>Cognome</label><input name="cognome" value="${v('cognome')}"></div>
@@ -4790,21 +4732,19 @@ app.get('/clienti-azienda',async(req,res)=>{
   try{
     await dpMasterEnsure();
     const q=dpMasterNorm(req.query.q); const like=`%${q}%`;
-    const archivio=String(req.query.archivio||'')==='1';
-    const filtro=archivio?'eliminato_at IS NOT NULL':'eliminato_at IS NULL';
     const rows=q
-      ? await all(`SELECT * FROM dp_clienti_master WHERE ${filtro} AND (ragione_sociale LIKE ? OR nome LIKE ? OR cognome LIKE ? OR codice LIKE ? OR piva LIKE ? OR codice_fiscale LIKE ? OR telefono LIKE ? OR citta LIKE ?) ORDER BY ragione_sociale LIMIT 500`,[like,like,like,like,like,like,like,like])
-      : await all(`SELECT * FROM dp_clienti_master WHERE ${filtro} ORDER BY ragione_sociale LIMIT 500`);
-    const tot=await get(`SELECT COUNT(*) AS n FROM dp_clienti_master WHERE ${filtro}`).catch(()=>({n:rows.length}));
-    const allFiscal=await all('SELECT id,piva,codice_fiscale FROM dp_clienti_master WHERE eliminato_at IS NULL');
+      ? await all(`SELECT * FROM dp_clienti_master WHERE ragione_sociale LIKE ? OR nome LIKE ? OR cognome LIKE ? OR codice LIKE ? OR piva LIKE ? OR codice_fiscale LIKE ? OR telefono LIKE ? OR citta LIKE ? ORDER BY ragione_sociale LIMIT 500`,[like,like,like,like,like,like,like,like])
+      : await all(`SELECT * FROM dp_clienti_master ORDER BY ragione_sociale LIMIT 500`);
+    const tot=await get(`SELECT COUNT(*) AS n FROM dp_clienti_master`).catch(()=>({n:rows.length}));
+    const allFiscal=await all('SELECT id,piva,codice_fiscale FROM dp_clienti_master');
     const counts=new Map();
     for(const c of allFiscal){for(const k of dpMasterDuplicateKeys(c))counts.set(k,(counts.get(k)||0)+1);}
     const trs=rows.map(x=>{
       const name=dpMasterVisibleName(x);
       const duplicate=dpMasterDuplicateKeys(x).some(k=>(counts.get(k)||0)>1);
-      return `<tr><td>${esc(x.codice||'')}</td><td><b>${name?esc(name):'<span style="color:#b00020">⚠️ NOME MANCANTE</span>'}</b>${duplicate?'<div style="color:#b00020;font-weight:bold">⚠️ CODICE FISCALE / P.IVA DUPLICATI</div>':''}</td><td>${esc(x.piva||'')}<br>${esc(x.codice_fiscale||'')}</td><td>${esc(x.citta||'')} ${esc(x.provincia||'')}</td><td>${esc(x.telefono||'')}</td><td>${esc(x.codice_iva||'-')}</td><td>${esc(x.codice_pagamento||'-')}</td><td>${x.banca_iban?esc(x.banca_iban):'-'}</td><td><a class="btn" href="/clienti-azienda/${x.id}">Apri</a><a class="btn btn2" href="/clienti-azienda/${x.id}/modifica">Modifica</a>${archivio?`<a class="btn btn2" href="/clienti-azienda/${x.id}/ripristina">Ripristina</a>`:`<a class="btn" style="background:#961c1c" href="/clienti-azienda/${x.id}/elimina">Elimina</a>`}</td></tr>`;
+      return `<tr><td>${esc(x.codice||'')}</td><td><b>${name?esc(name):'<span style="color:#b00020">⚠️ NOME MANCANTE</span>'}</b>${duplicate?'<div style="color:#b00020;font-weight:bold">⚠️ CODICE FISCALE / P.IVA DUPLICATI</div>':''}</td><td>${esc(x.piva||'')}<br>${esc(x.codice_fiscale||'')}</td><td>${esc(x.citta||'')} ${esc(x.provincia||'')}</td><td>${esc(x.telefono||'')}</td><td>${esc(x.codice_iva||'-')}</td><td>${esc(x.codice_pagamento||'-')}</td><td>${x.banca_iban?esc(x.banca_iban):'-'}</td><td><a class="btn" href="/clienti-azienda/${x.id}">Apri</a><a class="btn btn2" href="/clienti-azienda/${x.id}/modifica">Modifica</a></td></tr>`;
     }).join('');
-    res.send(page('Clienti aziendali',`<div class="box"><h2>👥 CLIENTI - ANAGRAFICA UNICA ${archivio?'(ARCHIVIO ELIMINATI)':''}</h2><p><b>${Number(tot?.n||0)}</b> clienti condivisi tra <b>Noleggio, Trasporti e Officina</b>.</p><form><input type="hidden" name="archivio" value="${archivio?1:0}"><input name="q" value="${esc(q)}" placeholder="Cliente, P.IVA, C.F., telefono, città"><button>Cerca</button></form><a class="btn" href="/clienti-azienda/nuovo">＋ Nuovo cliente</a><a class="btn btn2" href="/">DP Gestionale</a> <a class="btn btn2" href="/clienti-azienda${archivio?'':'?archivio=1'}">${archivio?'Clienti attivi':'Archivio eliminati'}</a></div><div class="box" style="overflow:auto"><table><tr><th>Codice</th><th>Cliente</th><th>P.IVA / CF</th><th>Località</th><th>Telefono</th><th>IVA</th><th>Pagamento</th><th>IBAN</th><th></th></tr>${trs||'<tr><td colspan="9">Nessun cliente</td></tr>'}</table></div>`));
+    res.send(page('Clienti aziendali',`<div class="box"><h2>👥 CLIENTI - ANAGRAFICA UNICA</h2><p><b>${Number(tot?.n||0)}</b> clienti condivisi tra <b>Noleggio, Trasporti e Officina</b>.</p><form><input name="q" value="${esc(q)}" placeholder="Cliente, P.IVA, C.F., telefono, città"><button>Cerca</button></form><a class="btn" href="/clienti-azienda/nuovo">＋ Nuovo cliente</a><a class="btn btn2" href="/">DP Gestionale</a></div><div class="box" style="overflow:auto"><table><tr><th>Codice</th><th>Cliente</th><th>P.IVA / CF</th><th>Località</th><th>Telefono</th><th>IVA</th><th>Pagamento</th><th>IBAN</th><th></th></tr>${trs||'<tr><td colspan="9">Nessun cliente</td></tr>'}</table></div>`));
   }catch(e){
     console.error('V308 clienti azienda:',e);
     res.status(500).send(page('Errore clienti',`<div class="box"><h2 class="bad">Errore apertura clienti</h2><pre>${esc(e.message||String(e))}</pre><a class="btn btn2" href="/">Dashboard</a></div>`));
@@ -4817,62 +4757,14 @@ app.post('/clienti-azienda',async(req,res)=>{
     if(!dpMasterVisibleName(d))return res.status(400).send(dpMasterForm(d,'/clienti-azienda','Nuovo cliente: inserire nome o ragione sociale'));
     const duplicate=await dpMasterFindDuplicate(d);
     if(duplicate)return res.status(409).send(page('Cliente già presente',dpMasterDuplicateWarning(duplicate)));
-    d.codice=''; // V387: il numero e assegnato dal server, mai dal browser per un nuovo cliente.
     const cols=Object.keys(d), vals=Object.values(d);
     const r=await run(`INSERT INTO dp_clienti_master(${cols.join(',')},updated_at) VALUES(${cols.map(()=>'?').join(',')},CURRENT_TIMESTAMP)`,vals);
-    await dpMasterAssignMissingCodes();
     await dpMasterSyncOne(r.lastID);res.redirect('/clienti-azienda/'+r.lastID);
   }catch(e){console.error('V385 insert cliente:',e);res.status(500).send(page('Errore cliente',`<div class="box"><h2>Cliente non salvato</h2><p>${esc(e.message||String(e))}</p><a class="btn" href="/clienti-azienda">Torna ai clienti</a></div>`));}
 });
 app.get('/clienti-azienda/:id',async(req,res)=>{
   await dpMasterEnsure();const c=await get(`SELECT * FROM dp_clienti_master WHERE id=?`,[req.params.id]);if(!c)return res.redirect('/clienti-azienda');
-  res.send(page('Scheda cliente',`<div class="box"><h2>👥 ${esc(dpMasterVisibleName(c)||'NOME MANCANTE — MODIFICARE')}</h2><p><b>Codice cliente:</b> ${esc(c.codice||'Non assegnato')}</p><p><b>P.IVA:</b> ${esc(c.piva||'')} &nbsp; <b>CF:</b> ${esc(c.codice_fiscale||'')}</p><p><b>Telefono:</b> ${esc(c.telefono||'')} &nbsp; <b>Email:</b> ${esc(c.email||'')}</p><p><b>PEC / SDI:</b> ${esc(c.pec||'')} / ${esc(c.sdi||'')}</p><hr><p><b>Codice IVA:</b> ${esc(c.codice_iva||'-')}</p><p><b>Pagamento:</b> ${esc(c.codice_pagamento||'-')}</p><p><b>Banca:</b> ${esc(c.banca_cliente||'-')}</p><p><b>IBAN:</b> ${esc(c.banca_iban||'-')}</p><p><a class="btn" href="/clienti-azienda/${c.id}/modifica">✏️ Modifica</a><a class="btn btn2" href="/clienti-azienda">Torna clienti</a> ${c.eliminato_at?`<a class="btn" href="/clienti-azienda/${c.id}/ripristina">Ripristina</a>`:`<a class="btn" style="background:#961c1c" href="/clienti-azienda/${c.id}/elimina">Elimina</a>`}</p></div>`));
-});
-// V386 - Eliminazione reversibile dell'anagrafica unica, senza perdere contratti e fatture.
-// Le righe nelle tabelle RENT/TRASPORTI rimangono intatte e gli import automatici
-// non ricreano il cliente eliminato, poiche' il record master mantiene i collegamenti.
-app.get('/clienti-azienda/:id/elimina',async(req,res)=>{
-  try{
-    await dpMasterEnsure();
-    const c=await get('SELECT * FROM dp_clienti_master WHERE id=?',[req.params.id]);
-    if(!c)return res.redirect('/clienti-azienda');
-    if(c.eliminato_at)return res.redirect('/clienti-azienda?archivio=1');
-    const audit=await dpMasterDocumentLinks(c);
-    const refs=audit.refs;
-    res.send(page('Elimina cliente',`<div class="box"><h2>⚠️ Eliminare dall'elenco ${esc(dpMasterVisibleName(c)||'questo cliente')}?</h2>
-      <p>Il cliente viene <b>rimosso dall'elenco attivo</b> ma conservato nell'archivio eliminati. Contratti, fatture, documenti e collegamenti storici non vengono cancellati.</p>
-      ${audit.blocked?`<p class="notice"><b>Archiviazione BLOCCATA.</b> ${refs.length?refs.map(esc).join(' — '):''} ${audit.unverifiable?'Uno o piu controlli non sono verificabili: intervento manuale richiesto.':''}</p>`:'<p>Nessun documento collegato rilevato nei controlli previsti. I dati nei sistemi esterni (es. FATEL/Drive) non possono essere verificati qui.</p>'}
-      ${audit.blocked?'':`<form method="POST" action="/clienti-azienda/${Number(c.id)}/elimina"><button style="background:#961c1c">Conferma eliminazione dall\'elenco</button>`}
-      <a class="btn btn2" href="/clienti-azienda/${Number(c.id)}">${audit.blocked?'Torna al cliente':'Annulla'}</a>${audit.blocked?'':'</form>'}</div>`));
-  }catch(e){res.status(500).send(page('Errore eliminazione',`<div class="box"><p>${esc(e.message)}</p></div>`));}
-});
-app.post('/clienti-azienda/:id/elimina',async(req,res)=>{
-  try{
-    await dpMasterEnsure();
-    const c=await get('SELECT * FROM dp_clienti_master WHERE id=? AND eliminato_at IS NULL',[req.params.id]);
-    if(!c)return res.redirect('/clienti-azienda');
-    const audit=await dpMasterDocumentLinks(c);
-    if(audit.blocked)return res.status(409).send(page('Archiviazione bloccata',`<div class="box"><h2>Cliente NON eliminato</h2><p>Ci sono documenti collegati oppure verifiche incomplete.</p><p>${audit.refs.map(esc).join(' — ')}</p><a class="btn" href="/clienti-azienda/${Number(c.id)}">Torna al cliente</a></div>`));
-    await run('UPDATE dp_clienti_master SET eliminato_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND eliminato_at IS NULL',[req.params.id]);
-    res.redirect('/clienti-azienda');
-  }catch(e){res.status(500).send(page('Errore eliminazione',`<div class="box"><p>${esc(e.message)}</p></div>`));}
-});
-app.get('/clienti-azienda/:id/ripristina',async(req,res)=>{
-  await dpMasterEnsure();
-  const c=await get('SELECT * FROM dp_clienti_master WHERE id=?',[req.params.id]);
-  if(!c)return res.redirect('/clienti-azienda?archivio=1');
-  res.send(page('Ripristina cliente',`<div class="box"><h2>Ripristinare ${esc(dpMasterVisibleName(c)||'cliente')}?</h2><form method="POST" action="/clienti-azienda/${Number(c.id)}/ripristina"><button>Conferma ripristino</button> <a class="btn btn2" href="/clienti-azienda?archivio=1">Annulla</a></form></div>`));
-});
-app.post('/clienti-azienda/:id/ripristina',async(req,res)=>{
-  try{
-    await dpMasterEnsure();
-    const c=await get('SELECT * FROM dp_clienti_master WHERE id=?',[req.params.id]);
-    if(!c)return res.redirect('/clienti-azienda?archivio=1');
-    const other=await dpMasterFindDuplicate(c,c.id);
-    if(other&&!other.eliminato_at)return res.status(409).send(page('Duplicato',dpMasterDuplicateWarning(other)));
-    await run('UPDATE dp_clienti_master SET eliminato_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?',[c.id]);
-    res.redirect('/clienti-azienda/'+c.id);
-  }catch(e){res.status(500).send(page('Errore ripristino',`<div class="box"><p>${esc(e.message)}</p></div>`));}
+  res.send(page('Scheda cliente',`<div class="box"><h2>👥 ${esc(dpMasterVisibleName(c)||'NOME MANCANTE — MODIFICARE')}</h2><p><b>P.IVA:</b> ${esc(c.piva||'')} &nbsp; <b>CF:</b> ${esc(c.codice_fiscale||'')}</p><p><b>Telefono:</b> ${esc(c.telefono||'')} &nbsp; <b>Email:</b> ${esc(c.email||'')}</p><p><b>PEC / SDI:</b> ${esc(c.pec||'')} / ${esc(c.sdi||'')}</p><hr><p><b>Codice IVA:</b> ${esc(c.codice_iva||'-')}</p><p><b>Pagamento:</b> ${esc(c.codice_pagamento||'-')}</p><p><b>Banca:</b> ${esc(c.banca_cliente||'-')}</p><p><b>IBAN:</b> ${esc(c.banca_iban||'-')}</p><p><a class="btn" href="/clienti-azienda/${c.id}/modifica">✏️ Modifica</a><a class="btn btn2" href="/clienti-azienda">Torna clienti</a></p></div>`));
 });
 app.get('/clienti-azienda/:id/modifica',async(req,res)=>{await dpMasterEnsure();const c=await get(`SELECT * FROM dp_clienti_master WHERE id=?`,[req.params.id]);if(!c)return res.redirect('/clienti-azienda');res.send(dpMasterForm(c,`/clienti-azienda/${c.id}/modifica`,'Modifica cliente aziendale'));});
 app.post('/clienti-azienda/:id/modifica',async(req,res)=>{
@@ -4886,7 +4778,6 @@ app.post('/clienti-azienda/:id/modifica',async(req,res)=>{
       const sameExisting=dpMasterDuplicateKeys(current||{}).some(k=>dpMasterDuplicateKeys(d).includes(k) && dpMasterDuplicateKeys(duplicate).includes(k));
       if(!sameExisting)return res.status(409).send(page('Cliente già presente',dpMasterDuplicateWarning(duplicate)));
     }
-    if(d.codice){const same=await get('SELECT id FROM dp_clienti_master WHERE codice=? AND id<>?',[d.codice,req.params.id]);if(same)throw new Error('Codice cliente gia assegnato a un altro cliente');}
     const cols=Object.keys(d),vals=Object.values(d);
     await run(`UPDATE dp_clienti_master SET ${cols.map(k=>`${k}=?`).join(',')},updated_at=CURRENT_TIMESTAMP WHERE id=?`,[...vals,req.params.id]);
     await dpMasterSyncOne(req.params.id);res.redirect('/clienti-azienda/'+req.params.id);
@@ -5317,7 +5208,7 @@ function formPrenotazione(mezzi, selectedMezzo, selectedData, action, query = {}
   const driverOpts = conducentiCliente.map((d,i)=>`<option value="${i}">${esc(d.nome || '')}${d.patente ? ' - Pat. ' + esc(d.patente) : ''}</option>`).join('');
   const driverSelects = conducentiCliente.length ? `<div class="full"><p class="notice"><b>Conducenti salvati per questo cliente:</b> scegli dal menu e i campi si compilano da soli.</p></div><div><label>Scegli conducente 1</label><select onchange="dpFillDriver(1,this.value)"><option value="">-- manuale --</option>${driverOpts}</select></div><div><label>Scegli conducente 2</label><select onchange="dpFillDriver(2,this.value)"><option value="">-- manuale --</option>${driverOpts}</select></div>` : '';
   return `<form method="POST" action="${action}">
-    <script>window.DP_CONDUCENTI_CLIENTE=${driverJson};function dpFillDriver(n,i){var d=(window.DP_CONDUCENTI_CLIENTE||[])[Number(i)]; if(!d)return; function set(name,val){var el=document.querySelector('[name="'+name+'"]'); if(el) el.value=val||'';} if(n===1){set('conducente1',d.nome);set('conducente1_cf',d.cf);set('conducente1_doc_numero',d.doc);set('conducente1_doc_scadenza',(d.doc_scad||'').slice(0,10));set('patente1',d.patente);set('conducente1_patente_numero',d.patente);set('patente1_scadenza',(d.patente_scad||'').slice(0,10));set('conducente1_patente_scadenza',(d.patente_scad||'').slice(0,10));set('categoria_patente',d.cat);set('conducente1_categoria_patente',d.cat);} else {set('conducente2',d.nome);set('conducente2_cf',d.cf);set('conducente2_doc_numero',d.doc);set('conducente2_doc_scadenza',(d.doc_scad||'').slice(0,10));set('patente2',d.patente);set('conducente2_patente_numero',d.patente);set('patente2_scadenza',(d.patente_scad||'').slice(0,10));set('conducente2_patente_scadenza',(d.patente_scad||'').slice(0,10));set('conducente2_categoria_patente',d.cat);}}</script>
+    <script>window.DP_CONDUCENTI_CLIENTE=${driverJson};function dpFillDriver(n,i){var d=(window.DP_CONDUCENTI_CLIENTE||[])[Number(i)]; if(!d)return; function set(name,val){var el=document.querySelector('[name="'+name+'"]'); if(el) el.value=val||'';} if(n===1){set('conducente1',d.nome);set('conducente1_cf',d.cf);set('conducente1_doc_numero',d.doc);set('conducente1_doc_scadenza',(d.doc_scad||'').slice(0,10));set('patente1',d.patente);set('conducente1_patente_numero',d.patente);set('patente1_scadenza',(d.patente_scad||'').slice(0,10));set('conducente1_patente_scadenza',(d.patente_scad||'').slice(0,10));set('categoria_patente',d.cat);set('conducente1_categoria_patente',d.cat);} else {set('conducente2',d.nome);var names=String(d.nome||'').trim().split(/\s+/);set('conducente2_nome',names.length>1?names.slice(0,-1).join(' '):(names[0]||''));set('conducente2_cognome',names.length>1?names[names.length-1]:'');set('conducente2_cf',d.cf);set('conducente2_doc_numero',d.doc);set('conducente2_doc_scadenza',(d.doc_scad||'').slice(0,10));set('patente2',d.patente);set('conducente2_patente_numero',d.patente);set('patente2_scadenza',(d.patente_scad||'').slice(0,10));set('conducente2_patente_scadenza',(d.patente_scad||'').slice(0,10));set('conducente2_categoria_patente',d.cat);}}</script>
     <div class="box" style="border:2px solid #0b6b2d">
       <h3>Cliente</h3>
       <p class="notice">Se il cliente e gia in archivio vai su <a href="/clienti">Clienti</a> e premi Crea contratto. Qui non devi reinserirlo ogni volta.</p>
@@ -5358,7 +5249,9 @@ function formPrenotazione(mezzi, selectedMezzo, selectedData, action, query = {}
         <div><label>Patente 1</label><input name="patente1" value="${qv('patente1') || qv('conducente1_patente_numero')}"></div>
         <div><label>Scadenza patente 1</label><input type="date" name="patente1_scadenza" value="${qv('patente1_scadenza')}"></div>
         <div><label>Categoria patente</label><input name="categoria_patente" value="${qv('categoria_patente') || qv('conducente1_categoria_patente')}"></div>
-        <div><label>Conducente 2</label><input name="conducente2" value="${qv('conducente2')}"></div>
+        <div><label>Nome e cognome 2° conducente</label><input name="conducente2" value="${qv('conducente2')}" placeholder="Nome e cognome completo"></div>
+        <div><label>Nome 2° conducente (facoltativo, più preciso)</label><input name="conducente2_nome" value="${qv('conducente2_nome')}"></div>
+        <div><label>Cognome 2° conducente (facoltativo, più preciso)</label><input name="conducente2_cognome" value="${qv('conducente2_cognome')}"></div>
         <div><label>CF conducente 2</label><input name="conducente2_cf" value="${qv('conducente2_cf')}"></div>
         <div><label>Doc. conducente 2</label><input name="conducente2_doc_numero" value="${qv('conducente2_doc_numero')}"></div>
         <div><label>Scad. doc. conducente 2</label><input type="date" name="conducente2_doc_scadenza" value="${qv('conducente2_doc_scadenza')}"></div>
@@ -6110,7 +6003,7 @@ app.post('/prenota-admin', async (req, res) => {
       tipo_cliente:b.tipo_cliente || 'privato', piva:b.piva, partita_iva:b.piva || b.partita_iva, ragione_sociale:b.ragione_sociale, pec:b.pec, sdi:b.sdi, codice_sdi:b.sdi || b.codice_sdi,
       indirizzo_fatturazione:b.indirizzo_fatturazione || b.indirizzo || '', citta_fatturazione:b.citta_fatturazione || b.citta || '', provincia_fatturazione:b.provincia_fatturazione || b.provincia || '', cap_fatturazione:b.cap_fatturazione || b.cap || '',
       conducente1:b.conducente1 || `${b.nome||''} ${b.cognome||''}`.trim(), conducente1_cf:b.conducente1_cf || b.codice_fiscale, conducente1_doc_numero:b.conducente1_doc_numero || b.documento_numero, conducente1_doc_scadenza:b.conducente1_doc_scadenza || b.documento_scadenza, conducente1_patente_numero:b.conducente1_patente_numero || b.patente1 || b.patente_numero, conducente1_patente_scadenza:b.conducente1_patente_scadenza || b.patente1_scadenza || b.patente_scadenza, conducente1_categoria_patente:b.conducente1_categoria_patente || b.categoria_patente, patente1:b.patente1 || b.conducente1_patente_numero || b.patente_numero, patente1_scadenza:b.patente1_scadenza || b.conducente1_patente_scadenza || b.patente_scadenza,
-      conducente2:b.conducente2, conducente2_cf:b.conducente2_cf, conducente2_doc_numero:b.conducente2_doc_numero, conducente2_doc_scadenza:b.conducente2_doc_scadenza, conducente2_patente_numero:b.conducente2_patente_numero || b.patente2, conducente2_patente:b.conducente2_patente_numero || b.patente2, conducente2_patente_scadenza:b.conducente2_patente_scadenza || b.patente2_scadenza, conducente2_categoria_patente:b.conducente2_categoria_patente, patente2:b.patente2 || b.conducente2_patente_numero, patente2_scadenza:b.patente2_scadenza || b.conducente2_patente_scadenza,
+      conducente2:b.conducente2 || [b.conducente2_nome,b.conducente2_cognome].filter(Boolean).join(' '), conducente2_nome:b.conducente2_nome || (String(b.conducente2||'').trim().split(/\s+/).length>1 ? String(b.conducente2||'').trim().split(/\s+/).slice(0,-1).join(' ') : String(b.conducente2||'').trim()), conducente2_cognome:b.conducente2_cognome || (String(b.conducente2||'').trim().split(/\s+/).length>1 ? String(b.conducente2||'').trim().split(/\s+/).slice(-1)[0] : ''), conducente2_cf:b.conducente2_cf, conducente2_doc_numero:b.conducente2_doc_numero, conducente2_doc_scadenza:b.conducente2_doc_scadenza, conducente2_patente_numero:b.conducente2_patente_numero || b.patente2, conducente2_patente:b.conducente2_patente_numero || b.patente2, conducente2_patente_scadenza:b.conducente2_patente_scadenza || b.patente2_scadenza, conducente2_categoria_patente:b.conducente2_categoria_patente, patente2:b.patente2 || b.conducente2_patente_numero, patente2_scadenza:b.patente2_scadenza || b.conducente2_patente_scadenza,
       mezzo_id:b.mezzo_id, targa:mezzo.targa || '', marca:mezzo.marca || '', modello:mezzo.modello || '', tipo:mezzo.tipo || '', categoria:mezzo.categoria || mezzo.tipo || '',
       data_inizio:b.data_inizio, data_fine:b.data_fine, ora_inizio:b.ora_inizio || '08:30', ora_fine:b.ora_fine || '18:00', giorni:calc.giorni,
       km_previsti:Number(b.km_previsti || 0), extra_fuori_orario:calc.extra_fuori_orario, extra_km:calc.extraKm,
@@ -8615,8 +8508,8 @@ app.get('/checkin/:id', async(req,res)=>{
  <label>Note rientro e motivazione eventuali rettifiche</label><textarea name="note">${esc(p.check_in_note||'')}</textarea>
  <p>Gli importi sono proposte modificabili. Nessun addebito viene confermato finché non premi Salva.</p>
  <button type="submit">Conferma importi e salva check-in</button><a class="btn btn2" href="/contratto/${p.id}/gestisci">Annulla</a></form></div>
- <script>(function(){const d=document;const g=id=>d.getElementById(id);const num=id=>Number(g(id).value)||0;const planned=${JSON.stringify(String(p.data_fine||'').slice(0,10))},base=${JSON.stringify(dpMoneyNum(p.totale))},kmOut=${JSON.stringify(Number(p.km_uscita||0))},incl=${JSON.stringify(c.inclusi)};const money=n=>'€ '+n.toFixed(2).replace('.',',');
- function calc(){const days=Math.max(0,num('ci-days')),kmadd=Math.max(0,num('ci-kmadd')),distance=Math.max(0,num('ci-kmin')-kmOut),extra=Math.max(0,distance-incl-kmadd),kmfee=extra*num('ci-kmrate')*1.22,total=base+num('ci-fee')+kmfee+num('ci-other');g('ci-preview').textContent='Giornate extra: '+days+' · Km percorsi: '+distance+' · Km inclusi: '+(incl+kmadd)+' · Km extra: '+extra+' · Extra km IVA inclusa: '+money(kmfee)+' · Supplemento ritardo: '+money(num('ci-fee'))+' · Rettifica: '+money(num('ci-other'))+' · TOTALE FINALE IVA COMPRESA: '+money(total);}
+ <script>(function(){const d=document;const g=id=>d.getElementById(id);const num=id=>Number(g(id).value)||0;const planned=${JSON.stringify(String(p.data_fine||'').slice(0,10))},base=${JSON.stringify(dpMoneyNum(p.totale))},kmOut=${JSON.stringify(Number(p.km_uscita||0))},incl=${JSON.stringify(c.inclusi)};const fixedManual=${JSON.stringify(String(p.prezzo_manual_enabled||'').toLowerCase()==='si' && dpMoneyNum(p.prezzo_manual_totale)>0 ? dpMoneyNum(p.prezzo_manual_totale) : null)},money=n=>'€ '+n.toFixed(2).replace('.',',');
+ function calc(){const days=Math.max(0,num('ci-days')),kmadd=Math.max(0,num('ci-kmadd')),distance=Math.max(0,num('ci-kmin')-kmOut),extra=Math.max(0,distance-incl-kmadd),kmfee=extra*num('ci-kmrate')*1.22,total=base+num('ci-fee')+kmfee+num('ci-other');g('ci-preview').textContent=(fixedManual!==null?'Totale manuale definitivo (extra km non sommati): '+money(Number(fixedManual))+' · ':'')+'Giornate extra: '+days+' · Km percorsi: '+distance+' · Km inclusi: '+(incl+kmadd)+' · Km extra: '+extra+' · Extra km IVA inclusa: '+money(kmfee)+' · Supplemento ritardo: '+money(num('ci-fee'))+' · Rettifica: '+money(num('ci-other'))+' · TOTALE FINALE IVA COMPRESA: '+money(fixedManual!==null?Number(fixedManual):total);}
  function suggest(){if(!planned)return;const delta=Math.round((Date.parse(g('ci-date').value+'T12:00:00Z')-Date.parse(planned+'T12:00:00Z'))/86400000);const morning=delta===1&&g('ci-time').value<='09:00';const days=Math.max(0,delta-(morning?1:0));g('ci-days').value=days;g('ci-fee').value=(morning?36.60:days*num('ci-rate')).toFixed(2);g('ci-kmadd').value=days*150;calc();}
  ['ci-date','ci-time'].forEach(id=>g(id).addEventListener('change',suggest));['ci-days','ci-rate','ci-fee','ci-kmadd','ci-kmrate','ci-kmin','ci-other'].forEach(id=>g(id).addEventListener('input',calc));calc();})();</script>`));
 });
@@ -8628,7 +8521,8 @@ app.post('/checkin/:id',async(req,res)=>{
  const days=Number(b.giorni_extra),kmadd=Number(b.km_aggiuntivi_inclusi),fee=Number(b.supplemento_ritardo),kmrate=Number(b.prezzo_km_extra),other=Number(b.rettifica_manuale),kmIn=Number(b.km_rientro);
  if(![days,kmadd,fee,kmrate,other,kmIn].every(Number.isFinite)||days<0||!Number.isInteger(days)||kmadd<0||fee<0||kmrate<0||kmIn<Number(p.km_uscita||0))return res.status(400).send('Controllare gli importi, i giorni e il contachilometri');
  const c=v180CheckinKmCalc(p,kmIn),allowed=c.inclusi+kmadd,extraKm=Math.max(0,c.kmPercorsi-allowed),suppKm=Math.round(extraKm*kmrate*(1+Number(IVA||0.22))*100)/100;
- const total=Math.round((dpMoneyNum(p.totale)+fee+suppKm+other)*100)/100;
+ const manualFixed=String(p.prezzo_manual_enabled||'').toLowerCase()==='si' && dpMoneyNum(p.prezzo_manual_totale)>0;
+ const total=manualFixed ? Math.round(dpMoneyNum(p.prezzo_manual_totale)*100)/100 : Math.round((dpMoneyNum(p.totale)+fee+suppKm+other)*100)/100;
  if(total<0)return res.status(400).send('Il totale non può essere negativo');
  await dpV338AuditEnsure();
  const details={giorni_extra:days,km_aggiuntivi_inclusi:kmadd,tariffa_km_extra:kmrate,supplemento_ritardo:fee,extra_km:extraKm,importo_extra_km:suppKm,rettifica_manuale:other,totale_prima:dpMoneyNum(p.totale),totale_finale:total};
@@ -10281,7 +10175,8 @@ app.get('/contratto/:id/gestisci', async (req,res)=>{
     <h2>Gestisci ${esc(p.codice||p.id)}</h2>
     <p><b>Cliente:</b> ${esc((p.nome||'')+' '+(p.cognome||''))}</p>
     <p><b>Periodo:</b> ${esc(dpDateTimeLabel(p.data_inizio, p.ora_inizio))} - ${esc(dpDateTimeLabel(p.data_fine, p.ora_fine))}</p>
-    <p><b>Totale:</b> ${euroHtml(p.totale||0)}</p>
+    <p><b>Totale finale:</b> ${euroHtml(dpNRentGross(p))}${String(p.prezzo_manual_enabled||'').toLowerCase()==='si' ? ' (importo manuale definitivo, extra km inclusi)' : ''}</p>
+    ${((p.conducente2_nome||'').trim() || (p.conducente2_cognome||'').trim() || (p.conducente2||'').trim() || (p.conducente2_patente_numero||'').trim()) ? `<div class="notice"><b>Secondo conducente:</b> ${esc([p.conducente2_nome,p.conducente2_cognome].filter(Boolean).join(' ').trim() || p.conducente2 || 'Da completare')}<br>CF: ${esc(p.conducente2_cf||'-')} · Nascita: ${esc(p.conducente2_data_nascita||'-')} · Documento: ${esc(p.conducente2_doc_numero||'-')} · Patente: ${esc(p.conducente2_patente_numero||p.conducente2_patente||p.patente2||'-')} · Categoria: ${esc(p.conducente2_categoria_patente||'-')}</div>` : ''}
     ${cauzioneHtml(p)}
     <p class="muted"><b>Azioni:</b> da qui fai firmare il cliente, invii il contratto su WhatsApp/Email e carichi foto o documenti.</p>
     ${v63ContractButtons(p)}
@@ -10385,8 +10280,8 @@ app.get('/prenotazione/:id/modifica', async (req,res)=>{
           <label>Patente conducente 1<input name="conducente1_patente_numero" value="${esc(p.conducente1_patente_numero || p.patente1 || p.patente_numero || '')}"></label>
           <label>Scad. patente conducente 1<input type="date" name="conducente1_patente_scadenza" value="${esc(v67IsoDate(p.conducente1_patente_scadenza || p.patente1_scadenza || p.patente_scadenza || ''))}"></label>
           <label>Cat. patente conducente 1<input name="conducente1_categoria_patente" value="${esc(p.conducente1_categoria_patente || p.categoria_patente || '')}"></label>
-          <label>Nome 2° autista<input name="conducente2_nome" value="${esc(p.conducente2_nome || '')}"></label>
-          <label>Cognome 2° autista<input name="conducente2_cognome" value="${esc(p.conducente2_cognome || '')}"></label>
+          <label>Nome 2° autista<input name="conducente2_nome" value="${esc(p.conducente2_nome || (!p.conducente2_cognome ? (p.conducente2||'').trim().split(/\s+/).slice(0,-1).join(' ') : '') || '')}"></label>
+          <label>Cognome 2° autista<input name="conducente2_cognome" value="${esc(p.conducente2_cognome || (!p.conducente2_nome ? (p.conducente2||'').trim().split(/\s+/).slice(-1).join(' ') : '') || '')}"></label>
           <label>CF 2° autista<input name="conducente2_cf" value="${esc(p.conducente2_cf || '')}"></label>
           <label>Data nascita 2° autista<input type="date" name="conducente2_data_nascita" value="${esc(v67IsoDate(p.conducente2_data_nascita || ''))}"></label>
           <label>Doc. 2° autista<input name="conducente2_doc_numero" value="${esc(p.conducente2_doc_numero || '')}"></label>
@@ -10394,6 +10289,7 @@ app.get('/prenotazione/:id/modifica', async (req,res)=>{
           <label>Patente 2° autista<input name="conducente2_patente_numero" value="${esc(p.conducente2_patente_numero || p.conducente2_patente || p.patente2 || '')}"></label>
           <label>Scad. patente 2<input type="date" name="conducente2_patente_scadenza" value="${esc(v67IsoDate(p.conducente2_patente_scadenza || p.patente2_scadenza))}"></label>
           <label>Cat. patente 2<input name="conducente2_categoria_patente" value="${esc(p.conducente2_categoria_patente || '')}"></label>
+          <label>Telefono 2° autista<input name="conducente2_recapito" value="${esc(p.conducente2_recapito || '')}"></label>
           <label>Tipo cliente<select name="tipo_cliente" onchange="toggleAzienda()"><option value="privato" ${(p.tipo_cliente||'privato')==='privato'?'selected':''}>Privato</option><option value="azienda" ${p.tipo_cliente==='azienda'?'selected':''}>Azienda</option></select></label>
           <label>Ragione sociale<input name="ragione_sociale" value="${esc(p.ragione_sociale)}"></label>
           <label>Partita IVA<input name="partita_iva" value="${esc(p.partita_iva || p.piva)}"></label>
@@ -10408,7 +10304,8 @@ app.get('/prenotazione/:id/modifica', async (req,res)=>{
           <label>Orario check-in<input type="time" name="check_in_orario" value="${esc(p.check_in_orario || '')}"></label>
           <label>Km previsti<input type="number" name="km_previsti" value="${esc(p.km_previsti || 150)}"></label>
           <label>Totale attuale<input name="totale" value="${esc(p.totale)}" readonly></label>
-          <label>Prezzo manuale IVA inclusa<input type="number" step="0.01" name="prezzo_manual_totale" value="${esc(p.prezzo_manual_totale || '')}" placeholder="Lascia vuoto = automatico"></label>
+          <label>TOTALE FINALE MANUALE IVA inclusa (comprende anche i km extra)<input type="number" min="0" step="0.01" name="prezzo_manual_totale" value="${esc(p.prezzo_manual_totale || '')}" placeholder="Vuoto = totale automatico + km"></label>
+          <p class="notice"><b>Importo definitivo:</b> se inserisci ad esempio 300,00 il PDF e la fatturazione riportano esattamente €300,00. I km rimangono nel riepilogo informativo ma non si sommano ancora.</p>
           <label>Nota tariffa manuale<input name="tariffa_manuale_note" value="${esc(p.tariffa_manuale_note || '')}" placeholder="Es. prezzo concordato"></label>
           <label>Stato<select name="stato"><option value="preventivo" ${p.stato==='preventivo'?'selected':''}>Preventivo</option><option value="bozza" ${p.stato==='bozza'?'selected':''}>Bozza</option><option value="contratto" ${p.stato==='contratto'?'selected':''}>Contratto</option><option value="firmato" ${p.stato==='firmato'?'selected':''}>Firmato</option><option value="in_corso" ${p.stato==='in_corso'?'selected':''}>In corso/check-out</option><option value="rientrato" ${p.stato==='rientrato'?'selected':''}>Rientrato/check-in</option><option value="chiuso" ${p.stato==='chiuso'?'selected':''}>Chiuso</option></select></label>
           <label>Cauzione ricevuta<select name="cauzione_ricevuta" id="cauzione_ricevuta_v313"><option value="no" ${(p.cauzione_ricevuta||'no')==='no'?'selected':''}>NO</option><option value="si" ${p.cauzione_ricevuta==='si'?'selected':''}>SI</option></select></label>
@@ -10470,7 +10367,7 @@ app.post('/prenotazione/:id/modifica', async (req,res)=>{
         mezzo_id=COALESCE(?,mezzo_id), targa=COALESCE(?,targa), marca=COALESCE(?,marca), modello=COALESCE(?,modello), tipo=COALESCE(?,tipo), categoria=COALESCE(?,categoria),
         nome=?, cognome=?, telefono=?, email=?, codice_fiscale=?, indirizzo=?, citta=?, cap=?,
         data_nascita=?, luogo_nascita=?, cittadinanza_cod=?, documento_tipo=?, documento_numero=?, documento_scadenza=?,
-        patente_numero=?, patente_scadenza=?, conducente1=?, conducente1_cf=?, conducente1_doc_numero=?, conducente1_doc_scadenza=?, conducente1_patente_numero=?, conducente1_patente_scadenza=?, conducente1_categoria_patente=?, patente1=?, patente1_scadenza=?, categoria_patente=?, conducente2_nome=?, conducente2_cognome=?, conducente2=?, conducente2_cf=?, conducente2_data_nascita=?, conducente2_doc_numero=?, conducente2_doc_scadenza=?, conducente2_patente_numero=?, conducente2_patente=?, conducente2_patente_scadenza=?, conducente2_categoria_patente=?, tipo_cliente=?, ragione_sociale=?, partita_iva=?, piva=?, pec=?, codice_sdi=?, sdi=?, indirizzo_fatturazione=?,
+        patente_numero=?, patente_scadenza=?, conducente1=?, conducente1_cf=?, conducente1_doc_numero=?, conducente1_doc_scadenza=?, conducente1_patente_numero=?, conducente1_patente_scadenza=?, conducente1_categoria_patente=?, patente1=?, patente1_scadenza=?, categoria_patente=?, conducente2_nome=?, conducente2_cognome=?, conducente2=?, conducente2_cf=?, conducente2_data_nascita=?, conducente2_doc_numero=?, conducente2_doc_scadenza=?, conducente2_patente_numero=?, conducente2_patente=?, conducente2_patente_scadenza=?, conducente2_categoria_patente=?, conducente2_recapito=?, tipo_cliente=?, ragione_sociale=?, partita_iva=?, piva=?, pec=?, codice_sdi=?, sdi=?, indirizzo_fatturazione=?,
         data_inizio=?, ora_inizio=?, data_fine=?, ora_fine=?, check_out_orario=?, check_in_orario=?,
         giorni=?, km_previsti=?, km_inclusi=?, extra_fuori_orario=?, extra_km=?, imponibile=?, iva=?, totale=?, totale_finale=?, prezzo_manual_enabled=?, prezzo_manual_imponibile=?, prezzo_manual_totale=?, tariffa_manuale_note=?, cauzione=?, stato=?,
         cauzione_ricevuta=?, cauzione_importo=?, cauzione_metodo=?, note=?
@@ -10480,9 +10377,9 @@ app.post('/prenotazione/:id/modifica', async (req,res)=>{
           v62Val(b.data_nascita), v62Val(b.luogo_nascita), v62Val(b.cittadinanza_cod || '100000100'), v62Val(b.documento_tipo || 'IDENT'), v62Val(b.documento_numero), v62Val(b.documento_scadenza),
           v62Val(b.patente_numero), v62Val(b.patente_scadenza),
           v62Val(b.conducente1 || [b.nome,b.cognome].filter(Boolean).join(' ')), v62Val(b.conducente1_cf || b.codice_fiscale), v62Val(b.conducente1_doc_numero || b.documento_numero), v62Val(b.conducente1_doc_scadenza || b.documento_scadenza), v62Val(b.conducente1_patente_numero || b.patente_numero), v62Val(b.conducente1_patente_scadenza || b.patente_scadenza), v62Val(b.conducente1_categoria_patente || b.categoria_patente), v62Val(b.conducente1_patente_numero || b.patente_numero), v62Val(b.conducente1_patente_scadenza || b.patente_scadenza), v62Val(b.conducente1_categoria_patente || b.categoria_patente),
-          v62Val(b.conducente2_nome), v62Val(b.conducente2_cognome), v62Val([b.conducente2_nome,b.conducente2_cognome].filter(Boolean).join(' ')), v62Val(b.conducente2_cf), v62Val(b.conducente2_data_nascita), v62Val(b.conducente2_doc_numero), v62Val(b.conducente2_doc_scadenza), v62Val(b.conducente2_patente_numero), v62Val(b.conducente2_patente_numero), v62Val(b.conducente2_patente_scadenza), v62Val(b.conducente2_categoria_patente), v62Val(b.tipo_cliente || 'privato'), v62Val(b.ragione_sociale), v62Val(b.partita_iva), v62Val(b.partita_iva), v62Val(b.pec), v62Val(b.codice_sdi), v62Val(b.codice_sdi), v62Val(b.indirizzo_fatturazione),
+          v62Val(b.conducente2_nome), v62Val(b.conducente2_cognome), v62Val([b.conducente2_nome,b.conducente2_cognome].filter(Boolean).join(' ')), v62Val(b.conducente2_cf), v62Val(b.conducente2_data_nascita), v62Val(b.conducente2_doc_numero), v62Val(b.conducente2_doc_scadenza), v62Val(b.conducente2_patente_numero), v62Val(b.conducente2_patente_numero), v62Val(b.conducente2_patente_scadenza), v62Val(b.conducente2_categoria_patente), v62Val(b.conducente2_recapito), v62Val(b.tipo_cliente || 'privato'), v62Val(b.ragione_sociale), v62Val(b.partita_iva), v62Val(b.partita_iva), v62Val(b.pec), v62Val(b.codice_sdi), v62Val(b.codice_sdi), v62Val(b.indirizzo_fatturazione),
           dataInizio, oraInizio, dataFine, oraFine, v62Val(b.check_out_orario), v62Val(b.check_in_orario),
-          calc.giorni, kmPrevisti, Number(mezzo.km_inclusi || kmCategoria(mezzo.categoria)), calc.extra_fuori_orario, calc.extraKm, calc.imponibile, calc.iva, calc.totale, (Number(oldP.supplemento_km_rientro||0) > 0 || oldP.km_rientro ? v180Money(v188TotaleFinale(calc.totale, oldP.supplemento_km_rientro)) : null), prezzoManualeAttivo ? 'si' : '', prezzoManualeAttivo ? v180Money(calc.imponibile) : '', prezzoManualeAttivo ? v180Money(calc.totale) : '', v62Val(b.tariffa_manuale_note), cauzioneImporto, v62Val(b.stato || 'contratto'),
+          calc.giorni, kmPrevisti, Number(mezzo.km_inclusi || kmCategoria(mezzo.categoria)), calc.extra_fuori_orario, calc.extraKm, calc.imponibile, calc.iva, calc.totale, (prezzoManualeAttivo ? v180Money(calc.totale) : (Number(oldP.supplemento_km_rientro||0) > 0 || oldP.km_rientro ? v180Money(v188TotaleFinale(calc.totale, oldP.supplemento_km_rientro)) : null)), prezzoManualeAttivo ? 'si' : '', prezzoManualeAttivo ? v180Money(calc.imponibile) : '', prezzoManualeAttivo ? v180Money(calc.totale) : '', v62Val(b.tariffa_manuale_note), cauzioneImporto, v62Val(b.stato || 'contratto'),
           cauzioneRicevuta, cauzioneImporto, cauzioneMetodo, v62Val(b.note), req.params.id
       ]);
       try{ if (typeof v163AfterContractChange === 'function') { await v163AfterContractChange(req.params.id); } else { await syncContrattoDriveV63(req.params.id); } }catch(e){ console.log('V170 sync dopo modifica warning:', e.message); }
@@ -14425,7 +14322,6 @@ app.get('/trasporti/fattura/:id.pdf',async(req,res)=>{
       T('SOLUZIONI PER FLOTTE',300,y+17,130,6.5,'Helvetica-Bold','#fff','center');
       T('0744 817108  •  logistica@trasportidp.com',405,y+14,105,6.4,'Helvetica-Bold','#fff','center');
       T('TRASPORTO AUTO IN TUTTA ITALIA',405,y+32,105,6.6,'Helvetica-Bold','#fff','center');
-      T('TRASPORTI DP S.r.l., titolare del trattamento, tratta i dati ai sensi del Reg. UE 2016/679 (GDPR). Informativa: www.trasportidp.com',20,y+51,W-120,5.25,'Helvetica','#fff');
     }
 
     let idx=0;
@@ -14529,7 +14425,8 @@ async function dpNNextInvoiceNumber(anno,serie='N'){
   return Number(r?.n||1);
 }
 function dpNRentGross(p){
-  const vals=[p?.totale_finale,p?.prezzo_manual_totale,p?.totale];
+  const vals=(String(p?.prezzo_manual_enabled||'').toLowerCase()==='si' && dpMoneyNum(p?.prezzo_manual_totale)>0)
+    ? [p?.prezzo_manual_totale] : [p?.totale_finale,p?.totale];
   for(const v of vals){const n=Number(String(v??'').replace(',','.'));if(Number.isFinite(n)&&n>0)return n;}
   return 0;
 }
@@ -15271,7 +15168,6 @@ app.get('/fatturazione/libere/:id/pdf',async(req,res)=>{
   doc.rect(W-78,fy,26,H-fy).fill(GREEN);doc.rect(W-52,fy,26,H-fy).fill('#fff');doc.rect(W-26,fy,26,H-fy).fill(RED);
   T('TRASPORTI DP S.R.L.',25,fy+17,193,8,'Helvetica-Bold','#fff');T('0744 817108 - info@trasportidp.com',232,fy+17,276,7,'Helvetica-Bold','#fff');
   T(final?'CONSEGNA SDI NON VERIFICATA':'DOCUMENTO DI PROVA - NON INVIARE',25,fy+37,474,7,'Helvetica-Bold','#fff');
-  T('TRASPORTI DP S.r.l., titolare del trattamento, tratta i dati ai sensi del Reg. UE 2016/679 (GDPR). Informativa: www.trasportidp.com',25,fy+51,W-120,5.25,'Helvetica','#fff');
   doc.end();
  }catch(e){if(!res.headersSent)res.status(500).send('PDF non disponibile: '+e.message);else res.end();}
 });
