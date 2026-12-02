@@ -8471,8 +8471,8 @@ function dpV338LateProposal(p,date,time,dayPrice){
 app.get('/checkout/:id', async (req, res) => {
   const p = await get(`SELECT * FROM prenotazioni WHERE id=?`, [req.params.id]);
   if (!p) return res.send('Contratto non trovato');
-  const nowTime = new Date().toLocaleTimeString('it-IT',{hour:'2-digit',minute:'2-digit'});
-  res.send(page('Check-out', `<div class="box"><h2>📤 Check-out mezzo</h2><p><b>Contratto:</b> ${esc(p.codice||p.id)}</p><form method="POST" action="/checkout/${p.id}"><div class="grid"><div><label>Data effettiva check-out</label><input type="date" name="check_out_data" value="${esc(p.data_inizio||new Date().toISOString().slice(0,10))}" required><label>Orario check-out</label><input type="time" name="check_out_orario" value="${esc(p.check_out_orario || p.ora_inizio || nowTime)}"></div><div><label>Carburante uscita</label><select name="carburante_uscita">${fuelOptions(p.carburante_uscita)}</select></div><div><label>Km uscita</label><input type="number" name="km_uscita" value="${esc(p.km_uscita)}"></div></div><label>Note check-out / danni presenti</label><textarea name="note">${esc(p.check_out_note || p.note)}</textarea><button>Salva check-out</button></form><div class="actions"><a class="btn btn3" href="/documenti/${p.id}">📸 Carica foto uscita</a><a class="btn btn2" href="/contratto/${p.id}/gestisci">⬅️ Torna contratto</a></div></div>`));
+  const nowTime = new Date().toLocaleTimeString('it-IT',{timeZone:'Europe/Rome',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+  res.send(page('Check-out', `<div class="box"><h2>📤 Check-out mezzo</h2><p><b>Contratto:</b> ${esc(p.codice||p.id)}</p><form method="POST" action="/checkout/${p.id}"><div class="grid"><div><label>Data effettiva check-out</label><input type="date" name="check_out_data" value="${esc(p.data_inizio||new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()))}" required><label>Orario check-out</label><input type="time" name="check_out_orario" value="${esc(p.check_out_orario || p.ora_inizio || nowTime)}"></div><div><label>Carburante uscita</label><select name="carburante_uscita">${fuelOptions(p.carburante_uscita)}</select></div><div><label>Km uscita</label><input type="number" name="km_uscita" value="${esc(p.km_uscita)}"></div></div><label>Note check-out / danni presenti</label><textarea name="note">${esc(p.check_out_note || p.note)}</textarea><button>Salva check-out</button></form><div class="actions"><a class="btn btn3" href="/documenti/${p.id}">📸 Carica foto uscita</a><a class="btn btn2" href="/contratto/${p.id}/gestisci">⬅️ Torna contratto</a></div></div>`));
 });
 app.post('/checkout/:id', async (req, res) => {
   const p = await get(`SELECT mezzo_id FROM prenotazioni WHERE id=?`, [req.params.id]);
@@ -8487,8 +8487,8 @@ app.post('/checkout/:id', async (req, res) => {
 app.get('/checkin/:id', async(req,res)=>{
  const p=await get('SELECT * FROM prenotazioni WHERE id=?',[req.params.id]);
  if(!p)return res.status(404).send('Contratto non trovato');
- const today=new Date().toISOString().slice(0,10);
- const date=today,tm=new Date().toLocaleTimeString('it-IT',{hour:'2-digit',minute:'2-digit'});
+ const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+ const date=today,tm=new Date().toLocaleTimeString('it-IT',{timeZone:'Europe/Rome',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
  const c=v180CheckinKmCalc(p,p.km_rientro||p.km_uscita);
  const days=Math.max(1,Number(p.giorni)||1);
  const dayPrice=Math.round(dpMoneyNum(p.totale)/days*100)/100;
